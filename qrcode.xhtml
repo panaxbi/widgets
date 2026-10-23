@@ -29,8 +29,12 @@
           const value = this.getAttribute("value") || this.textContent.trim()
           if (!value) return
 
-          new QRCode(content, {
-            text: value,
+          // qrcodejs 1.0.0 retains bytes from the previous character in its
+          // UTF-8 encoder. Encode Unicode explicitly to preserve accents/emoji.
+          const unicode = /[^\x00-\x7f]/.test(value)
+          const bytes = unicode ? [239, 187, 191, ...new TextEncoder().encode(value)] : null
+          const qr = new QRCode(content, {
+            text: unicode ? "a".repeat(bytes.length) : value,
             width: +(this.getAttribute("size") || 160),
             height: +(this.getAttribute("size") || 160),
             colorDark: this.getAttribute("color") || "#000000",
@@ -39,6 +43,15 @@
               (this.getAttribute("ecc") || "M").toUpperCase()
             ] ?? QRCode.CorrectLevel.M
           })
+          if (unicode) {
+            qr._oQRCode.dataList[0].parsedData = bytes
+            qr._oQRCode.dataCache = null
+            qr._oQRCode.make()
+            qr._oDrawing.draw(qr._oQRCode)
+            qr.makeImage()
+            content.title = value
+          }
+          this.qrModuleCount = qr._oQRCode.getModuleCount()
         } catch (error) {
           if (revision !== this._qrRevision) return
           this.setAttribute("data-qr-error", "true")

@@ -4,18 +4,18 @@ xover.listener.on('changeFilter', function (position, value) {
 
 navbar = {};
 
-navbar.requests = function (document, request) {
-	let source = document?.source || request?.source;
-	return [
-		request,
-		document?.request,
-		...(source?.requests || [])
-	].filter(Boolean).distinct();
-}
+//navbar.requests = function (document, request) {
+//	let source = document?.source || request?.source;
+//	return [
+//		request,
+//		document?.request,
+//		...(source?.requests || [])
+//	].filter(Boolean).distinct();
+//}
 
-navbar.findRequest = function (document, request) {
-	return navbar.requests(document, request).find(candidate => candidate.contract?.exists);
-}
+//navbar.findRequest = function (document, request) {
+//	return navbar.requests(document, request).find(candidate => candidate.contract?.exists);
+//}
 
 navbar.parameter = function (contract, name) {
 	name = '' + (name || '');
@@ -23,20 +23,9 @@ navbar.parameter = function (contract, name) {
 	return contract?.parameters?.find(parameter => !parameter.output && parameter.name.replace(/^@/, '') === bare) || null;
 }
 
-navbar.setParameter = function (source, request, parameter, value) {
+navbar.setParameter = function (request, parameter, value) {
 	if (!parameter) return;
-	let sourceUrl = source?.url;
-	let requestUrl = request?.url;
-	let bare = parameter.name.replace(/^@/, '');
-	let sourceName = sourceUrl?.searchParams.has(bare) && !sourceUrl.searchParams.has(parameter.name) ? bare : parameter.name;
-	for (let [url, name] of [[sourceUrl, sourceName], [requestUrl, parameter.name]]) {
-		if (!url) continue;
-		if (value == null || value === '') {
-			url.searchParams.delete(name);
-		} else {
-			url.searchParams.set(name, value);
-		}
-	}
+	request.searchParams.set(parameter.name, value);
 }
 
 navbar.sync = async function (document, request) {
@@ -61,21 +50,35 @@ navbar.sync = async function (document, request) {
 	return request;
 }
 
-xover.listener.on('beforeFetch', async function ({ document, request }) {
-	request = await navbar.sync(document, request);
+navbar.sync = async function (document, request) {
+	if (!request) return;
+	let contract = request.contract || {};
+	for (let field of [...top.document.querySelectorAll('form fieldset > [name]')]) {
+		let scope = await field.scope;
+		if (!document.contains(scope.parentNode)) continue;
+		let parameter = navbar.parameter(contract, field.getAttribute('name') || scope.closest('*')?.localName);
+		if (!parameter) continue;
+		let value = field.value;
+		//if (!value && source?.url?.searchParams.has(parameter.name)) value = source.url.searchParams.get(parameter.name);
+		//if (!value && source?.url?.searchParams.has(parameter.name.replace(/^@/, ''))) value = source.url.searchParams.get(parameter.name.replace(/^@/, ''));
+		if (!value || field.closest('.mutually-exclusive') && field.matches('[type=hidden]')) value = null;
+		request.searchParams.set(parameter.name, value)
+	}
 	return request;
+}
+
+xover.listener.on('beforeFetch', async function ({ document, request }) {
+	await navbar.sync(document, request);
 })
 
-xover.listener.on('change::@state:selected', async function ({ document, value, request }) {
+xover.listener.on('change::@state:selected', async function ({ document, value }) {
+	this.inert = true;
+	let request = document.request;
+	let contract = document.source?.contract;
+	let parameter = navbar.parameter(contract, this.parentNode.localName);
+	if (!(parameter && request)) return;
 	request = await navbar.sync(document, request);
-	if (!request || !instanceOf.call(this, Attr)) return;
-	let parameter = navbar.parameter(request.contract, this.parentNode.name);
-	if (!parameter) return;
-	let source = document?.source || request.source;
-	navbar.setParameter(source, request, parameter, value);
-	request.source = source;
-	request.target = document;
-	await request.fetch();
+	//await request.fetch();
 })
 
 function beforeTransform({ document }) {

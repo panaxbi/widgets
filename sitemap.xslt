@@ -16,8 +16,9 @@ xmlns:xo="http://panax.io/xover"
 		<aside class="sidebar">
 			<script>
 				<![CDATA[xo.listener.on('click', function(event){ 
-			    if (!event.srcElement.closest('aside,nav')) {
-			        toggleSidebar(false);
+			    const sidebar = document.querySelector('#shell > aside.sidebar');
+			    if (sidebar && !event.srcElement?.closest?.('aside, nav, [aria-controls="sitemap"]')) {
+			        sidebar.dispatch('shell:sitemap', { open: false });
 				}
 			})]]>
 			</script>

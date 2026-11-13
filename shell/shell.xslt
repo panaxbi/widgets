@@ -10,7 +10,8 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 
 	<xsl:template match="/" priority="-1">
 		<section>
-			<script src="shell.js"/>
+			<script src="sitemap.js?v=1"/>
+			<script src="shell.js?v=2"/>
 			<xsl:apply-templates mode="shell:widget"/>
 		</section>
 	</xsl:template>
@@ -104,7 +105,7 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 			</style>
 			<xsl:apply-templates mode="shell:nav-title" select="."/>
 			<nav class="navbar navbar-expand navbar-light" style="padding:.6rem 1.25rem; position: sticky;">
-				<span class="menu_toggle" style="font-size:30px;" onclick="toggleSidebar()">
+				<span class="menu_toggle" style="font-size:30px;" aria-controls="sitemap" onclick="this.dispatch('shell:sitemap')">
 					&#9776; <img src=""/>
 				</span>
 				<div class="navbar-collapse collapse">

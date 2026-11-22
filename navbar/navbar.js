@@ -51,11 +51,11 @@ navbar.sync = async function (document, request) {
 }
 
 navbar.sync = async function (document, request) {
-	if (!request) return;
+	if (!document || !request) return request;
 	let contract = request.contract || {};
 	for (let field of [...top.document.querySelectorAll('form fieldset > [name]')]) {
 		let scope = await field.scope;
-		if (!document.contains(scope.parentNode)) continue;
+		if (!scope?.parentNode || !document.contains(scope.parentNode)) continue;
 		let parameter = navbar.parameter(contract, field.getAttribute('name') || scope.closest('*')?.localName);
 		if (!parameter) continue;
 		let value = field.value;

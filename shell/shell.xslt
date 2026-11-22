@@ -1,4 +1,4 @@
-﻿<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns="http://www.w3.org/1999/xhtml"
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns="http://www.w3.org/1999/xhtml"
 xmlns:xo="http://panax.io/xover"
 xmlns:session="http://panax.io/session"
 xmlns:sitemap="http://panax.io/sitemap"
@@ -7,14 +7,22 @@ xmlns:state="http://panax.io/state"
 xmlns:source="http://panax.io/xover/binding/source"
 xmlns:xlink="http://www.w3.org/1999/xlink"
 >
+	<xsl:param name="shell:navigation" select="true()"/>
+	<xsl:param name="shell:controls" select="$shell:navigation"/>
+	<xsl:param name="shell:navigation-label" select="'Abrir navegación'"/>
+	<xsl:param name="shell:navigation-unavailable-label" select="'Navegación no disponible'"/>
+	<xsl:attribute-set name="shell:root">
+		<xsl:attribute name="class">wrapper sitemap_collapsed</xsl:attribute>
+	</xsl:attribute-set>
 
 	<xsl:template match="/" priority="-1">
-		<script src="shell.js"/>
+		<script src="sidebar-availability.js"/>
+		<script src="shell.js?v=261113"/>
 		<xsl:apply-templates mode="shell:widget"/>
 	</xsl:template>
 
 	<xsl:template match="*|@*" mode="shell:widget">
-		<section id="shell" class="wrapper sitemap_collapsed" xo-silence="@aria-* @data-bs-*">
+		<section id="shell" xsl:use-attribute-sets="shell:root" xo-silence="@aria-* @data-bs-*">
 			<style>
 				<![CDATA[
 			@media print {
@@ -82,7 +90,17 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 					overflow: hidden;
 				}
 				
-				nav.navbar .menu_toggle {
+				#shell > nav.navbar button.menu_toggle {
+					background: transparent;
+					border: 0;
+					padding: 0;
+				}
+				#shell > nav.navbar button.menu_toggle:disabled {
+					color: var(--shell-navigation-disabled-color, currentColor);
+					cursor: not-allowed;
+					opacity: .65;
+				}
+                nav.navbar .menu_toggle {
 					color: silver; 
 					cursor:wait;
 				}
@@ -130,9 +148,9 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 			</style>
 			<xsl:apply-templates mode="shell:nav-title" select="."/>
 			<nav class="navbar navbar-expand navbar-light" style="padding:.6rem 1.25rem; position: sticky;">
-				<span class="menu_toggle" style="font-size:30px; margin-right: .5rem;" onclick="toggleSidebar()">
+				<xsl:if test="$shell:navigation"><button type="button" class="menu_toggle" disabled="disabled" aria-disabled="true" aria-label="{$shell:navigation-label}" aria-controls="sitemap" aria-expanded="false" data-unavailable-label="{$shell:navigation-unavailable-label}" title="{$shell:navigation-unavailable-label}" style="font-size:30px; margin-right: .5rem;" onclick="toggleSidebar()">
 					&#9776;
-				</span>
+				</button></xsl:if>
 				<div class="navbar-collapse collapse">
 					<div>
 						<!--Logo-->
@@ -141,22 +159,34 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 						</a>
 					</div>
 					<div class="anteanter_section search"></div>
-					<span xo-source="#menu">
-					</span>
+					<xsl:if test="$shell:navigation"><xsl:apply-templates select="." mode="shell:menu"/></xsl:if>
 				</div>
 			</nav>
-			<span class="page-menu" xo-source="active" xo-stylesheet="../page_navbar.xslt"/>
+			<xsl:apply-templates select="." mode="shell:page-menu"/>
 			<main>
+				<xsl:apply-templates select="." mode="shell:content"/>
 			</main>
+			<xsl:if test="$shell:controls">
 			<footer class="d-flex flex-wrap justify-content-between align-items-center py-2 px-3 trash-zone">
 				<div id="page_controls" xo-source="active" xo-stylesheet="../page_controls.xslt" class="col-md-8 d-flex align-items-center">
 				</div>
 				<ul id="shell_buttons" class="nav col-md-4 justify-content-end list-unstyled d-flex" xo-source="active" xo-stylesheet="../shell_buttons.xslt">
 				</ul>
 			</footer>
-			<aside class="sidebar" xo-source="#sitemap" xo-stylesheet="../sitemap.xslt" id="sitemap"/>
+			</xsl:if>
+			<xsl:if test="$shell:navigation">
+			<xsl:apply-templates select="." mode="shell:sitemap"/>
+			</xsl:if>
+			<xsl:if test="$shell:controls">
 			<div class="settings" xo-source="#settings" xo-stylesheet="../settings.xslt"/>
+			</xsl:if>
 		</section>
+	</xsl:template>
+
+	<xsl:template mode="shell:menu" match="*|@*"><span xo-source="#menu"/></xsl:template>
+	<xsl:template mode="shell:content" match="*|@*"/>
+	<xsl:template mode="shell:page-menu" match="*|@*">
+		<span class="page-menu" xo-source="active" xo-stylesheet="../page_navbar.xslt"/>
 	</xsl:template>
 
 	<xsl:template mode="shell:nav-search" match="*">
@@ -173,4 +203,7 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 		</header>
 	</xsl:template>
 
+	<xsl:template match="*" mode="shell:sitemap">
+		<aside class="sidebar" xo-source="#sitemap" xo-stylesheet="../sitemap.xslt" id="sitemap"/>
+	</xsl:template>
 </xsl:stylesheet>

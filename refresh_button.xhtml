@@ -3,33 +3,137 @@
       return (target.source || target).fetch({ cache: 'reload' })
   })
 </script>
-<template role="button" class="btn" tabindex="0">
+<style>
+    [data-refresh-button] { position: relative; }
+    [data-refresh-button] [data-refresh-countdown]:not([hidden]) {
+      position: absolute;
+      inset-block-start: -.35rem;
+      inset-inline-end: -.35rem;
+      display: grid;
+      place-items: center;
+      min-inline-size: 1.25rem;
+      block-size: 1.25rem;
+      border-radius: 50%;
+      background: var(--refresh-countdown-bg, #ffcf70);
+      color: var(--refresh-countdown-color, #292522);
+      font: 600 .75rem/1 system-ui, sans-serif;
+      pointer-events: none;
+    }
+    [data-refresh-button].refresh-pressed { animation: refresh-press 320ms ease-out; }
+    @keyframes refresh-press {
+      25% { filter: brightness(.8); transform: scale(.92); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      @keyframes refresh-press {
+        25% { filter: brightness(.8); transform: none; }
+      }
+    }
+  </style>
+<template role="button" class="btn" tabindex="0" data-refresh-button="" auto-apply="0" dirty-mode="url" refresh-label="Actualizar" apply-label="Continuar" dirty-class="" action="">
   <script>
     xover.listener.on(['urlchange', 'success'], function ({ url }) {
+        if (self.getAttribute('dirty-mode') === 'manual') return;
         if (!url?.source?.document || url.source.document !== xover.references.scopeDocument.call(self)) return;
         self.update(url.dirty);
     }, { key: self });
     constructor.extend({
-        update(dirty) {
+        update(dirty, restart = false) {
             const button = this;
-            const root = button.shadowRoot || button;
-            const icon = root.querySelector('svg');
-            const text = dirty ? 'Continuar' : 'Actualizar';
+            const text = dirty
+                ? button.getAttribute('apply-label') || 'Continuar'
+                : button.getAttribute('refresh-label') || 'Actualizar';
+            const wasDirty = button.hasAttribute('data-dirty');
             if (dirty) button.setAttribute('data-dirty', '');
             else button.removeAttribute('data-dirty');
+            const dirtyClass = button.getAttribute('dirty-class');
+            if (dirtyClass) button.classList.toggle(dirtyClass, dirty);
+            if (!dirty) button.stopRefreshCountdown?.();
+            else if (!wasDirty || restart) button.startRefreshCountdown?.();
             button.setAttribute('aria-label', text);
             button.setAttribute('title', text);
+            const icon = (button.shadowRoot || button).querySelector('svg');
             if (!icon) return;
             icon.setAttribute('class', dirty ? 'bi bi-arrow-right' : 'bi bi-arrow-clockwise');
-            icon.innerHTML = dirty
-                ? '<path fill-rule="evenodd" d="M1 8a.5.5 0 0 1 .5-.5h11.793l-3.147-3.146a.5.5 0 0 1 .708-.708l4 4a.5.5 0 0 1 0 .708l-4 4a.5.5 0 0 1-.708-.708L13.293 8.5H1.5A.5.5 0 0 1 1 8"/>'
-                : '<path fill-rule="evenodd" d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2z"/><path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466"/>';
+            icon.innerHTML = dirty ? '<path fill-rule="evenodd" d="M1 8a.5.5 0 0 1 .5-.5h11.793l-3.147-3.146a.5.5 0 0 1 .708-.708l4 4a.5.5 0 0 1 0 .708l-4 4a.5.5 0 0 1-.708-.708L13.293 8.5H1.5A.5.5 0 0 1 1 8"/>'
+                : '<path fill-rule="evenodd" d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2z" /><path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466" />';
         },
         init() {
             if (!this.onRefresh) {
-                this.onRefresh = () => this.ownerDocument.dispatch('refresh');
+                const view = this.ownerDocument.defaultView;
+                let timer;
+                let pointerListener;
+                let hovering = view.matchMedia('(hover: hover)').matches ? this.matches(':hover') : false;
+                const badge = (this.shadowRoot || this).querySelector('[data-refresh-countdown]');
+                const showSeconds = seconds => {
+                    if (!badge) return;
+                    badge.hidden = !seconds;
+                    badge.textContent = seconds ? String(seconds) : '';
+                };
+                const canRefresh = () => {
+                    if (!this.isConnected || !this.getClientRects().length) return false;
+                    if (this.hasAttribute('disabled')) return false;
+                    return this.getAttribute('aria-busy') !== 'true';
+                };
+                const pauseCountdown = () => {
+                    view.clearTimeout(timer);
+                    showSeconds(0);
+                };
+                this.stopRefreshCountdown = () => {
+                    pauseCountdown();
+                    pointerListener?.abort();
+                    pointerListener = undefined;
+                };
+                this.startRefreshCountdown = () => {
+                    this.stopRefreshCountdown();
+                    const seconds = Number(this.getAttribute('auto-apply'));
+                    if (!Number.isFinite(seconds) || !(seconds > 0) || !canRefresh()) return;
+                    const pending = () => this.getAttribute('data-dirty') === 'true' ? canRefresh() : false;
+                    const begin = () => {
+                        if (hovering) return;
+                        const deadline = view.performance.now() + seconds * 1000;
+                        const tick = () => {
+                            if (!pending()) return this.stopRefreshCountdown();
+                            const remaining = deadline - view.performance.now();
+                            if (!(remaining > 0)) return this.onRefresh();
+                            showSeconds(Math.ceil(remaining / 1000));
+                            timer = view.setTimeout(tick, Math.min(1000, remaining));
+                        };
+                        tick();
+                    };
+                    pointerListener = new view.AbortController();
+                    view.addEventListener('pointermove', () => {
+                        if (!pending()) return this.stopRefreshCountdown();
+                        pauseCountdown();
+                        if (!hovering) timer = view.setTimeout(begin, 200);
+                    }, { signal: pointerListener.signal, passive: true });
+                    begin();
+                };
+                this.onRefresh = () => {
+                    this.stopRefreshCountdown();
+                    if (!canRefresh()) return;
+                    if (Number(this.getAttribute('auto-apply')) > 0) {
+                        this.classList.remove('refresh-pressed');
+                        void this.offsetWidth;
+                        this.classList.add('refresh-pressed');
+                    }
+                    const action = this.getAttribute('action');
+                    if (action) return this.dispatch(action);
+                    return this.ownerDocument.dispatch('refresh');
+                };
+                this.addEventListener('pointerenter', event => {
+                    if (event.pointerType !== 'mouse') return;
+                    hovering = true;
+                    if (pointerListener) pauseCountdown();
+                });
+                this.addEventListener('pointerleave', event => {
+                    if (event.pointerType !== 'mouse') return;
+                    hovering = false;
+                    if (pointerListener) this.startRefreshCountdown();
+                });
                 this.addEventListener('click', this.onRefresh);
+                this.addEventListener('animationend', () => this.classList.remove('refresh-pressed'));
                 this.addEventListener('keydown', event => {
+                    if (event.repeat) return;
                     if (['Enter', ' '].includes(event.key)) {
                         event.preventDefault();
                         this.onRefresh();
@@ -40,8 +144,9 @@
         }
     });
   </script>
-  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" class="bi bi-arrow-clockwise" viewBox="0 0 16 16">
+  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" class="bi bi-arrow-clockwise" aria-hidden="true" viewBox="0 0 16 16">
     <path fill-rule="evenodd" d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2z" />
     <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466" />
   </svg>
+  <span data-refresh-countdown="" hidden="" aria-hidden="true"></span>
 </template>

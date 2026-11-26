@@ -83,12 +83,19 @@
                         closeCalendar = undefined;
                         if (trigger.isConnected) trigger.focus();
                     };
-                    dialog.onclose = closeCalendar;
-                    dialog.querySelector('[data-clear]').onclick = () => {
+                    dialog.addEventListener('close', event => {
+                        if (event.target !== dialog || dialog.open) return;
+                        closeCalendar?.();
+                    });
+                    const clearButton = dialog.querySelector('[data-clear]');
+                    const cancelButton = dialog.querySelector('[data-cancel]');
+                    clearButton.textContent = this.getAttribute('clear-label') || 'Borrar';
+                    cancelButton.textContent = this.getAttribute('cancel-label') || 'Cancelar';
+                    clearButton.onclick = () => {
                         this.selectDateRange('');
                         dialog.close();
                     };
-                    dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
+                    cancelButton.onclick = () => dialog.close();
                     dialog.showModal();
                     observer.observe(document.documentElement, { childList: true, subtree: true });
                 };
@@ -153,8 +160,8 @@
             <p class="mb-2 fw-semibold"></p>
             <input type="hidden" />
             <div class="d-flex justify-content-between gap-3 mt-3">
-                <button type="button" class="btn btn-outline-secondary" data-clear="">{{@clear-label}}</button>
-                <button type="button" class="btn btn-secondary" data-cancel="">{{@cancel-label}}</button>
+                <button type="button" class="btn btn-outline-secondary" data-clear="">Borrar</button>
+                <button type="button" class="btn btn-secondary" data-cancel="">Cancelar</button>
             </div>
         </dialog>
     </div>

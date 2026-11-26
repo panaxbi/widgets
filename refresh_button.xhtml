@@ -3,32 +3,6 @@
       return (target.source || target).fetch({ cache: 'reload' })
   })
 </script>
-<style>
-    [data-refresh-button] { position: relative; }
-    [data-refresh-button] [data-refresh-countdown]:not([hidden]) {
-      position: absolute;
-      inset-block-start: -.35rem;
-      inset-inline-end: -.35rem;
-      display: grid;
-      place-items: center;
-      min-inline-size: 1.25rem;
-      block-size: 1.25rem;
-      border-radius: 50%;
-      background: var(--refresh-countdown-bg, #ffcf70);
-      color: var(--refresh-countdown-color, #292522);
-      font: 600 .75rem/1 system-ui, sans-serif;
-      pointer-events: none;
-    }
-    [data-refresh-button].refresh-pressed { animation: refresh-press 320ms ease-out; }
-    @keyframes refresh-press {
-      25% { filter: brightness(.8); transform: scale(.92); }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      @keyframes refresh-press {
-        25% { filter: brightness(.8); transform: none; }
-      }
-    }
-  </style>
 <template role="button" class="btn" tabindex="0" data-refresh-button="" auto-apply="0" dirty-mode="url" refresh-label="Actualizar" apply-label="Continuar" dirty-class="" action="">
   <script>
     xover.listener.on(['urlchange', 'success'], function ({ url }) {
@@ -60,11 +34,44 @@
         init() {
             if (!this.onRefresh) {
                 const view = this.ownerDocument.defaultView;
+                const doc = this.ownerDocument;
+                if (!doc.getElementById('px-refresh-styles')) {
+                    const styles = doc.createElement('style');
+                    styles.id = 'px-refresh-styles';
+                    styles.textContent = `
+    [data-refresh-button] { position: relative; }
+    [data-refresh-button] [data-refresh-countdown]:not([hidden]) {
+      position: absolute;
+      inset-block-start: -.35rem;
+      inset-inline-end: -.35rem;
+      display: grid;
+      place-items: center;
+      min-inline-size: 1.25rem;
+      block-size: 1.25rem;
+      border-radius: 50%;
+      background: var(--refresh-countdown-bg, #ffcf70);
+      color: var(--refresh-countdown-color, #292522);
+      font: 600 .75rem/1 system-ui, sans-serif;
+      pointer-events: none;
+    }
+    [data-refresh-button].refresh-pressed { animation: refresh-press 320ms ease-out; }
+    @keyframes refresh-press {
+      25% { filter: brightness(.8); transform: scale(.92); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      @keyframes refresh-press {
+        25% { filter: brightness(.8); transform: none; }
+      }
+    }
+
+`;
+                    doc.head.append(styles);
+                }
                 let timer;
                 let pointerListener;
                 let hovering = view.matchMedia('(hover: hover)').matches ? this.matches(':hover') : false;
-                const badge = (this.shadowRoot || this).querySelector('[data-refresh-countdown]');
                 const showSeconds = seconds => {
+                    const badge = (this.shadowRoot || this).querySelector('[data-refresh-countdown]');
                     if (!badge) return;
                     badge.hidden = !seconds;
                     badge.textContent = seconds ? String(seconds) : '';

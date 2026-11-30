@@ -1,4 +1,4 @@
-﻿<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns="http://www.w3.org/1999/xhtml"
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns="http://www.w3.org/1999/xhtml"
 xmlns:xo="http://panax.io/xover"
 xmlns:session="http://panax.io/session"
 xmlns:sitemap="http://panax.io/sitemap"
@@ -15,6 +15,7 @@ xmlns:login="http://widgets.panaxbi.com/login"
 	   indent="yes"/>
 
 	<xsl:param name="session:debug"/>
+	<xsl:param name="login:script-src" select="'login.js'"/>
 
 	<xsl:param name="session:user_login"/>
 	<xsl:param name="session:status">unauthorized</xsl:param>
@@ -31,8 +32,23 @@ xmlns:login="http://widgets.panaxbi.com/login"
 		<xsl:apply-templates mode="login:widget"/>
 	</xsl:template>
 
+			<xsl:template name="login:authorizing-content">
+		<span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
+		<span>Autorizando…</span>
+	</xsl:template>
+
+	<xsl:template name="login:authorizing">
+		<div class="login-authorizing" role="status" xo-swap="@hidden">
+			<xsl:if test="$session:status!='authorizing'">
+				<xsl:attribute name="hidden">hidden</xsl:attribute>
+			</xsl:if>
+			<xsl:call-template name="login:authorizing-content"/>
+		</div>
+	</xsl:template>
+
 	<xsl:template match="*" mode="login:widget">
 		<section class="login" xo:use-attribute-sets="login:widget">
+			<xsl:apply-templates select="." mode="login:attributes"/>
 			<style>
 				<![CDATA[
 .login {
@@ -53,6 +69,10 @@ xmlns:login="http://widgets.panaxbi.com/login"
     background-size: cover;
 	height: 100vh;
 	width: 100vw;
+}
+
+.login .login-authorizing > .spinner-border {
+    margin-inline-end: .375em;
 }
 
 .login form {
@@ -126,8 +146,15 @@ div.container:has(div.g_id_signin.signup_button) {
 }
 			]]>
 			</style>
-			<script src="login.js" fetchpriority="high"/>
-			<form class="form-signin" onsubmit="var username=document.getElementById('username'); var password=document.getElementById('password'); xover.session.login( username, password, `{$session:connection_id}`);" action="javascript:void(0);">
+			<script src="{$login:script-src}" fetchpriority="high"/>
+			<xsl:call-template name="login:form"/>
+		</section>
+	</xsl:template>
+
+	<xsl:template match="*" mode="login:attributes"/>
+
+	<xsl:template name="login:form">
+		<form class="form-signin" onsubmit="var username=document.getElementById('username'); var password=document.getElementById('password'); xover.session.login( username, password, `{$session:connection_id}`);" action="javascript:void(0);">
 				<xsl:if test="$session:status='authorized'">
 					<xsl:attribute name="onsubmit"></xsl:attribute>
 					<xsl:attribute name="action">#</xsl:attribute>
@@ -169,7 +196,22 @@ div.container:has(div.g_id_signin.signup_button) {
 					</xsl:otherwise>
 				</xsl:choose>
 			</form>
-		</section>
+	</xsl:template>
+
+	<xsl:template name="login:submit-button">
+		<button type="submit" class="btn btn-primary w-100" xo-swap="@disabled">
+                            <xsl:if test="$session:status='authorizing'">
+                                <xsl:attribute name="disabled">disabled</xsl:attribute>
+                            </xsl:if>
+                            <span class="login-submit-label" xo-swap="@hidden">
+                                <xsl:if test="$session:status='authorizing'"><xsl:attribute name="hidden">hidden</xsl:attribute></xsl:if>
+                                Ingresar
+                            </span>
+                            <span class="login-authorizing" role="status" xo-swap="@hidden">
+                                <xsl:if test="$session:status!='authorizing'"><xsl:attribute name="hidden">hidden</xsl:attribute></xsl:if>
+                                <xsl:call-template name="login:authorizing-content"/>
+                            </span>
+                        </button>
 	</xsl:template>
 
 	<xsl:key name="login-button" match="*[/*/@meta:google-signin-client_id]" use="'google'"/>
@@ -232,6 +274,7 @@ div.container:has(div.g_id_signin.signup_button) {
 	</xsl:template>
 
 	<xsl:template mode="login:button" match="key('login-button','google')">
+		<xsl:call-template name="login:authorizing"/>
 		<link href="https://fonts.googleapis.com/css?family=Roboto" rel="stylesheet" type="text/css"/>
 		<script src="https://accounts.google.com/gsi/client" async="" defer=""></script>
 		<!--<script src="https://apis.google.com/js/platform.js" async="" defer=""></script>-->

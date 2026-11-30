@@ -1,4 +1,4 @@
-# Shared date range and shell widgets
+# Shared widgets
 
 ## Date range
 
@@ -14,6 +14,9 @@ default and also falls back to them when Flatpickr is unavailable.
 to control the Flatpickr display format. Set `label`, `from-label`,
 `to-label`, `clear-label` and `cancel-label` to supply accessible text
 and button labels in the host application's language.
+The Flatpickr dialog applies the clear and cancel labels when it opens.
+Its close handler checks that the dialog is still closed before cleaning
+it up and returning focus to the trigger.
 
 ## Shell navigation
 
@@ -56,3 +59,34 @@ The header and footer stay visible while the content scrolls. Set
 The navbar synchronizes fields bound to the request's document. It
 skips detached field bindings and requests without a document or
 request context, which can occur while changing views or signing out.
+
+## Refresh and apply
+
+`refresh_button.xhtml` follows changes to the request URL in its document
+scope. Use `dirty-mode="manual"` when the consuming view owns pending
+filter edits. Call `button.update(true)` when there are pending edits,
+`button.update(true, true)` to restart the countdown, and
+`button.update(false)` after applying them.
+
+Set `auto-apply` to a positive number of seconds to enable the idle
+countdown. Moving the pointer restarts it and hovering over the button
+pauses it. Clicking the button, pressing Enter or Space, or reaching the
+end of the countdown invokes the configured `action` event. The default
+action dispatches `refresh`. Use `refresh-label` and `apply-label` for
+the accessible labels in each state.
+
+## Login view
+
+Import `login.xslt` and set `login:script-src` to the login script
+for the application. Use the `login:attributes` mode to add attributes
+to the outer section, or override the named `login:form` template to
+supply the form. Override `login:authorizing-content` to customize the
+status shown while authorization is in progress.
+
+## Collection cards
+
+Use `card:widget` on an item, `card:content` to supply its body, and
+`card:add` on the collection. The add and remove buttons dispatch the
+events configured by the application in the scope of the collection and
+item respectively. The component guide includes an import example, the
+available CSS properties and the browser test. [Collection card](collection-card/collection-card.md)

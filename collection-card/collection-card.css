@@ -1,0 +1,9 @@
+.collection-card { position: relative; min-width: 0; break-inside: avoid; page-break-inside: avoid; }
+.collection-card-content { box-sizing: border-box; height: 100%; border: var(--collection-card-border, 2px solid #111); box-shadow: var(--collection-card-shadow, 1px 3px 4px #0003); padding: var(--collection-card-padding, 8px 10px 22px); }
+.collection-card-remove { display: inline-flex; align-items: center; justify-content: center; position: absolute; top: -12px; right: -12px; box-sizing: border-box; width: 28px; height: 28px; margin: 0; padding: 0; border: 1px solid var(--collection-card-outline, #b3c9c6); border-radius: 50%; background: var(--collection-card-button-background, #fff); color: var(--collection-card-color, #075b43); cursor: pointer; }
+.collection-card-add { display: flex; align-items: center; justify-content: center; box-sizing: border-box; width: 100%; min-height: var(--collection-card-min-height, 130px); padding: 16px; border: 2px dashed var(--collection-card-outline, #9bbdb6); border-radius: 2px; background: transparent; color: var(--collection-card-color, #075b43); cursor: pointer; }
+.collection-card-remove:hover, .collection-card-add:hover { background: var(--collection-card-hover-background, #edf5f3); }
+.collection-card-add:hover { border-color: var(--collection-card-color, #075b43); }
+.collection-card-remove:focus-visible, .collection-card-add:focus-visible { outline: 2px solid var(--collection-card-color, #075b43); outline-offset: 3px; }
+.collection-card-remove svg, .collection-card-add svg { pointer-events: none; flex-shrink: 0; }
+@media print { .collection-card-remove, .collection-card-add { display: none !important; } }

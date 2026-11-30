@@ -56,3 +56,16 @@ The header and footer stay visible while the content scrolls. Set
 The navbar synchronizes fields bound to the request's document. It
 skips detached field bindings and requests without a document or
 request context, which can occur while changing views or signing out.
+
+## Loading indicators
+
+Register `loader.xhtml` as `px-loader` in the XOver manifest when a view
+needs the shared request overlay. Attach the widget to the matching
+request's `trackers` set. The view owns any status text and the widget's
+placement. A continuation can carry more than one tracker, such as an
+inline indicator and a toast.
+
+For document-level loading, configure `site.seedLoading` in the XOver
+manifest and provide a stylesheet for the seed loader. Projects can
+choose their own branding in that stylesheet. A widget tracker is
+appropriate for individual requests that the seed loader does not cover.

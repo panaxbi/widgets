@@ -16,23 +16,62 @@
             const text = dirty
                 ? button.getAttribute('apply-label') || 'Continuar'
                 : button.getAttribute('refresh-label') || 'Actualizar';
-            const wasDirty = button.getAttribute('data-dirty') === 'true';
-            button.setAttribute('data-dirty', String(Boolean(dirty)));
+            const wasDirty = button.hasAttribute('data-dirty');
+            if (dirty) button.setAttribute('data-dirty', 'true');
+            else button.removeAttribute('data-dirty');
             const dirtyClass = button.getAttribute('dirty-class');
             if (dirtyClass) button.classList.toggle(dirtyClass, dirty);
             if (!dirty) button.stopRefreshCountdown?.();
             else if (!wasDirty || restart) button.startRefreshCountdown?.();
             button.setAttribute('aria-label', text);
             button.setAttribute('title', text);
+            const icon = (button.shadowRoot || button).querySelector('svg');
+            if (!icon) return;
+            icon.setAttribute('class', dirty ? 'bi bi-arrow-right' : 'bi bi-arrow-clockwise');
+            icon.innerHTML = dirty ? '<path fill-rule="evenodd" d="M1 8a.5.5 0 0 1 .5-.5h11.793l-3.147-3.146a.5.5 0 0 1 .708-.708l4 4a.5.5 0 0 1 0 .708l-4 4a.5.5 0 0 1-.708-.708L13.293 8.5H1.5A.5.5 0 0 1 1 8"/>'
+                : '<path fill-rule="evenodd" d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2z" /><path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466" />';
         },
         init() {
             if (!this.onRefresh) {
                 const view = this.ownerDocument.defaultView;
+                const doc = this.ownerDocument;
+                if (!doc.getElementById('px-refresh-styles')) {
+                    const styles = doc.createElement('style');
+                    styles.id = 'px-refresh-styles';
+                    styles.textContent = `
+    [data-refresh-button] { position: relative; }
+    [data-refresh-button] [data-refresh-countdown]:not([hidden]) {
+      position: absolute;
+      inset-block-start: -.35rem;
+      inset-inline-end: -.35rem;
+      display: grid;
+      place-items: center;
+      min-inline-size: 1.25rem;
+      block-size: 1.25rem;
+      border-radius: 50%;
+      background: var(--refresh-countdown-bg, #ffcf70);
+      color: var(--refresh-countdown-color, #292522);
+      font: 600 .75rem/1 system-ui, sans-serif;
+      pointer-events: none;
+    }
+    [data-refresh-button].refresh-pressed { animation: refresh-press 320ms ease-out; }
+    @keyframes refresh-press {
+      25% { filter: brightness(.8); transform: scale(.92); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      @keyframes refresh-press {
+        25% { filter: brightness(.8); transform: none; }
+      }
+    }
+
+`;
+                    doc.head.append(styles);
+                }
                 let timer;
                 let pointerListener;
                 let hovering = view.matchMedia('(hover: hover)').matches ? this.matches(':hover') : false;
-                const badge = (this.shadowRoot || this).querySelector('[data-refresh-countdown]');
                 const showSeconds = seconds => {
+                    const badge = (this.shadowRoot || this).querySelector('[data-refresh-countdown]');
                     if (!badge) return;
                     badge.hidden = !seconds;
                     badge.textContent = seconds ? String(seconds) : '';
@@ -108,44 +147,13 @@
                     }
                 });
             }
-            this.update(this.getAttribute('data-dirty') === 'true');
+            this.update(this.hasAttribute('data-dirty'));
         }
     });
   </script>
-  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" class="bi bi-arrow-clockwise" data-refresh-icon="" aria-hidden="true" viewBox="0 0 16 16">
+  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" class="bi bi-arrow-clockwise" aria-hidden="true" viewBox="0 0 16 16">
     <path fill-rule="evenodd" d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2z" />
     <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466" />
   </svg>
-  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" class="bi bi-arrow-right" data-apply-icon="" aria-hidden="true" viewBox="0 0 16 16">
-    <path fill-rule="evenodd" d="M1 8a.5.5 0 0 1 .5-.5h11.793l-3.147-3.146a.5.5 0 0 1 .708-.708l4 4a.5.5 0 0 1 0 .708l-4 4a.5.5 0 0 1-.708-.708L13.293 8.5H1.5A.5.5 0 0 1 1 8"/>
-  </svg>
   <span data-refresh-countdown="" hidden="" aria-hidden="true"></span>
-  <style>
-    [data-refresh-button] { position: relative; }
-    [data-refresh-button]:not([data-dirty="true"]) [data-apply-icon],
-    [data-refresh-button][data-dirty="true"] [data-refresh-icon] { display: none; }
-    [data-refresh-button] [data-refresh-countdown]:not([hidden]) {
-      position: absolute;
-      inset-block-start: -.35rem;
-      inset-inline-end: -.35rem;
-      display: grid;
-      place-items: center;
-      min-inline-size: 1.25rem;
-      block-size: 1.25rem;
-      border-radius: 50%;
-      background: var(--refresh-countdown-bg, #ffcf70);
-      color: var(--refresh-countdown-color, #292522);
-      font: 600 .75rem/1 system-ui, sans-serif;
-      pointer-events: none;
-    }
-    [data-refresh-button].refresh-pressed { animation: refresh-press 320ms ease-out; }
-    @keyframes refresh-press {
-      25% { filter: brightness(.8); transform: scale(.92); }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      @keyframes refresh-press {
-        25% { filter: brightness(.8); transform: none; }
-      }
-    }
-  </style>
 </template>

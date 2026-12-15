@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<!--
+ @license
+ Copyright 2019 Google LLC. All Rights Reserved.
+ SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="es">
+
+<head>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1">
+   <title>Loteador</title>
+   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.2.0-beta1/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-0evHe/X+R7YkIZDRvuzKMRqM+OrBnVFBL6DOitfPri4tjfHxaWutUpFmBp4vmVor" crossorigin="anonymous">
+   <script src="editor.js?v=7" defer></script>
+   <link rel="stylesheet" href="editor.css?v=5">
+</head>
+
+<body>
+   <header id="page-header">
+   <nav class="navbar navbar-expand-lg bg-light">
+      <div class="container-fluid">
+         <a class="navbar-brand" id="loteador-title" href="#">Loteador</a>
+         <button id="project-draw" type="button" class="btn btn-outline-primary btn-sm me-2" aria-pressed="false" hidden>Trazar polígono</button>
+         <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarSupportedContent" aria-controls="navbarSupportedContent" aria-expanded="false" aria-label="Toggle navigation">
+            <span class="navbar-toggler-icon"></span>
+         </button>
+         <div class="collapse navbar-collapse" id="navbarSupportedContent">
+            <ul class="navbar-nav me-auto mb-2 mb-lg-0">
+               <li class="nav-item">
+                  <a class="nav-link" href="#" onclick="loteadorUI.openLayersPanel(); return false;">Administrar capas</a>
+               </li>
+               <li class="nav-item" id="map-access-open" hidden>
+                  <button type="button" class="nav-link btn btn-link text-start" onclick="loteadorUI.showSharedMapAccess('open')">Mapa compartido</button>
+               </li>
+               <li class="nav-item dropdown">
+                  <a class="nav-link dropdown-toggle" href="#" id="navbarDropdown" role="button" data-bs-toggle="dropdown" aria-expanded="false">
+                     Vista
+                  </a>
+                  <ul class="dropdown-menu" aria-labelledby="navbarDropdown">
+                     <li><a class="dropdown-item" href="#" onclick="loteadorUI.toggleStreetNames(); return false;">Mostrar nombres de calles</a></li>
+                     <li data-community-nav><a class="dropdown-item" href="#" onclick="loteadorUI.toggleDemarcaciones(); return false;">Activar/Desactivar Demarcaciones</a></li>
+                     <li data-community-nav><a class="dropdown-item disabled" href="#">Casas en renta</a></li>
+                     <li data-community-nav><a class="dropdown-item disabled" href="#">Venta de comida</a></li>
+                     <li><a class="dropdown-item disabled" href="#">Venta de accesorios</a></li>
+                     <li data-community-nav><a class="dropdown-item disabled" href="#">Venta de ropa</a></li>
+                  </ul>
+               </li>
+               <li data-community-nav class="nav-item dropdown">
+                  <a class="nav-link dropdown-toggle" href="#" id="navbarDropdownReport" role="button" data-bs-toggle="dropdown" aria-expanded="false">
+                     Hacer reporte
+                  </a>
+                  <ul class="dropdown-menu" aria-labelledby="navbarDropdownReport">
+                     <li><a class="dropdown-item disabled" href="#">Reportar fuga</a></li>
+                     <li><a class="dropdown-item" href="#" onclick="loteadorUI.setCurrentStore('luminarias'); return false;">Reportar luminaria (marcador)</a></li>
+                     <li><a class="dropdown-item" href="#" onclick="loteadorUI.setCurrentStore('baches'); return false;">Reportar bache (marcador)</a></li>
+                     <li><a class="dropdown-item" href="#" onclick="loteadorUI.toggleSelection(); return false;">Solicitar pipa</a></li>
+                     <li><a class="dropdown-item disabled" href="#">Animales perdidos</a></li>
+                  </ul>
+               </li>
+               <li class="nav-item dropdown">
+                  <a class="nav-link dropdown-toggle" href="#" id="storeDropdown" role="button" data-bs-toggle="dropdown" aria-expanded="false">
+                     Capa activa: <span id="current-store-label">trazado</span>
+                  </a>
+                  <ul id="active-store-options" class="dropdown-menu" aria-labelledby="storeDropdown"></ul>
+               </li>
+            </ul>
+            <form data-community-nav class="d-flex" role="search">
+               <input class="form-control me-2" type="search" placeholder="Buscar" aria-label="Buscar" disabled>
+               <button class="btn btn-outline-success" type="submit">Buscar</button>
+            </form>
+         </div>
+      </div>
+   </nav>
+   <form id="map-search" class="map-search" role="search" aria-label="Buscar ubicación" hidden>
+      <div class="input-group input-group-sm">
+         <input id="map-search-query" type="search" class="form-control" aria-label="Domicilio o latitud y longitud"
+            placeholder="Domicilio o latitud, longitud" aria-describedby="map-search-status" required>
+         <button type="submit" class="btn btn-outline-primary">Buscar</button>
+      </div>
+      <p id="map-search-status" role="status" class="small mb-0"></p>
+   </form>
+   <section id="parcel-hls" class="parcel-hls" aria-label="Capas satelitales NASA HLS" hidden>
+      <label>Indicador
+         <select id="hls-metric" class="form-select form-select-sm">
+            <option value="">Mapa satelital</option>
+            <option value="ndvi">Vigor (NDVI)</option>
+            <option value="ndmi">Humedad de la vegetación (NDMI)</option>
+         </select>
+      </label>
+      <label>Fecha de observación
+         <select id="hls-date" class="form-select form-select-sm" disabled></select>
+      </label>
+      <p class="hls-legend" id="hls-legend" hidden></p>
+      <span id="hls-progress" role="status"></span>
+      <button type="button" class="btn btn-sm btn-outline-secondary" id="hls-retry" hidden>Reintentar</button>
+      <p id="hls-status" role="status"></p>
+      <a href="https://planetarycomputer.microsoft.com/dataset/hls2-l30" target="_blank" rel="noopener">NASA HLS L30 v2 · 30 m</a>
+   </section>
+   <div id="http-map-banner" class="bg-light border-bottom px-3 py-1 small" hidden>
+      <a id="map-https-link">Abrir copia HTTPS para compartir el mapa</a>
+      <button type="button" class="btn btn-outline-secondary btn-sm" onclick="loteadorUI.downloadMapBackup()">Descargar copia local</button>
+   </div>
+   </header>
+   <main id="map-workspace">
+   <p id="editor-error" class="alert alert-danger m-3" role="alert" hidden></p>
+   <svg class="position-absolute" width="0" height="0" aria-hidden="true" focusable="false">
+      <symbol id="layer-icon-edit" viewBox="0 0 24 24">
+         <path d="M13.5 6.5l4 4M4 20l4.5-1 11-11a2.8 2.8 0 0 0-4-4l-11 11L4 20Z"/>
+      </symbol>
+      <symbol id="layer-icon-show" viewBox="0 0 24 24">
+         <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/>
+         <circle cx="12" cy="12" r="2.5"/>
+      </symbol>
+      <symbol id="layer-icon-hide" viewBox="0 0 24 24">
+         <path d="m3 3 18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.7 6.2C16.7 4.6 22 12 22 12a18 18 0 0 1-2.9 3.3M6.3 7.7A18 18 0 0 0 2 12s3.5 6 10 6c1.7 0 3.1-.4 4.4-1"/>
+      </symbol>
+      <symbol id="layer-icon-rename" viewBox="0 0 24 24">
+         <path d="M4 8V5h16v3M12 5v14M8.5 19h7"/>
+      </symbol>
+      <symbol id="layer-icon-delete" viewBox="0 0 24 24">
+         <path d="M3 6h18M9 6V3h6v3M6 6l1 14h10l1-14M10 10v6m4-6v6"/>
+      </symbol>
+      <symbol id="layer-icon-add" viewBox="0 0 24 24">
+         <path d="M12 5v14M5 12h14"/>
+      </symbol>
+   </svg>
+   <template id="layer-row-template">
+      <div class="layer-row border-bottom py-1">
+         <div>
+            <strong class="layer-name d-block"></strong>
+            <small class="layer-details text-muted"></small>
+         </div>
+         <div class="d-flex gap-1">
+            <button type="button" class="btn btn-light layer-icon-button" data-action="edit" title="Editar" aria-label="Editar">
+               <svg aria-hidden="true"><use href="#layer-icon-edit"></use></svg>
+            </button>
+            <button type="button" class="btn btn-light layer-icon-button" data-action="visibility">
+               <svg aria-hidden="true"><use></use></svg>
+            </button>
+            <button type="button" class="btn btn-light layer-icon-button" data-action="rename" title="Renombrar" aria-label="Renombrar">
+               <svg aria-hidden="true"><use href="#layer-icon-rename"></use></svg>
+            </button>
+            <button type="button" class="btn btn-light text-danger layer-icon-button" data-action="delete" title="Borrar" aria-label="Borrar">
+               <svg aria-hidden="true"><use href="#layer-icon-delete"></use></svg>
+            </button>
+         </div>
+      </div>
+   </template>
+   <div id="layers-panel" class="card shadow-sm border-0" aria-labelledby="layers-title">
+      <div class="card-body d-flex flex-column p-3">
+         <div class="d-flex align-items-center justify-content-between mb-2">
+            <h6 id="layers-title" class="card-title mb-0">Capas</h6>
+            <button type="button" class="btn-close" title="Cerrar" aria-label="Cerrar" onclick="loteadorUI.closeLayersPanel()"></button>
+         </div>
+         <div id="layers-list" class="mb-3 small"></div>
+         <div class="flex-shrink-0">
+            <label for="new-layer-name" class="form-label mb-1">Agregar capa</label>
+            <div class="input-group input-group-sm">
+               <input id="new-layer-name" type="text" class="form-control" placeholder="Nombre">
+               <select id="new-layer-type" class="form-select" aria-label="Tipo de capa">
+                  <option value="marker">Marcadores</option>
+                  <option value="polygon">Polígonos</option>
+               </select>
+               <button class="btn btn-outline-secondary layer-icon-button" type="button" title="Agregar capa" aria-label="Agregar capa" onclick="loteadorUI.createLayerFromInputs()">
+                  <svg aria-hidden="true"><use href="#layer-icon-add"></use></svg>
+               </button>
+            </div>
+         </div>
+         <div class="flex-shrink-0 mt-2">
+            <div class="d-flex flex-wrap gap-1">
+               <button type="button" class="btn btn-outline-primary btn-sm" data-save-map onclick="loteadorUI.saveStores()">Guardar</button>
+               <button type="button" class="btn btn-outline-secondary btn-sm" onclick="loteadorUI.exportStores()">Descargar JSON</button>
+               <button type="button" class="btn btn-outline-secondary btn-sm" onclick="document.getElementById('map-restore-files').click()">Recuperar JSON</button>
+            </div>
+            <input id="map-restore-files" type="file" accept=".json,application/json" multiple hidden onchange="loteadorUI.restoreStores(this)">
+            <div class="small mt-1" role="status" data-map-save-status></div>
+         </div>
+      </div>
+   </div>
+   <div id="polygon-panel" class="card shadow-sm border-0">
+      <div class="card-body p-2">
+         <h6 class="card-title mb-1">Selección actual</h6>
+         <small id="selection-count" class="text-muted d-block mb-2">Sin selección</small>
+         <ul id="selection-list" class="list-group list-group-flush mb-2 small"></ul>
+         <div class="mb-2">
+            <label for="polygon-label-input" class="form-label mb-1">Etiqueta</label>
+            <input id="polygon-label-input" type="text" class="form-control form-control-sm" placeholder="Ej. Mzna 3 Lote 5 / Bache 1" />
+         </div>
+         <div class="mb-2">
+            <label class="form-label mb-1">Dirección</label>
+            <div id="marker-address" class="form-control form-control-sm"></div>
+         </div>
+         <div class="mb-2">
+            <label for="selection-coordinates" class="form-label mb-1">Coordenadas</label>
+            <input id="selection-coordinates" type="text" class="form-control form-control-sm" readonly />
+         </div>
+
+         <div class="mb-2">
+            <div class="form-label mb-1">Color del elemento</div>
+            <div class="input-group input-group-sm">
+               <input id="polygon-fill-color" type="color" oninput="loteadorUI.applySelectionStyle()" class="form-control form-control-color" value="#36688F" title="Color de relleno" />
+               <input id="polygon-stroke-color" type="color" oninput="loteadorUI.applySelectionStyle()" class="form-control form-control-color" value="#36688F" title="Color de borde" />
+            </div>
+         </div>
+
+         <div id="marker-style-group" class="mb-2">
+            <div id="marker-style-label" class="form-label mb-1">Tipo de marcador</div>
+            <details id="marker-style">
+               <summary class="btn btn-outline-secondary btn-sm w-100 d-flex align-items-center gap-2 dropdown-toggle" aria-labelledby="marker-style-label marker-style-name">
+                  <img id="marker-style-image" class="marker-style-preview" alt="">
+                  <span id="marker-style-name" class="flex-grow-1 text-start">Predeterminado</span>
+               </summary>
+               <div id="marker-style-options" class="list-group mt-1 small"></div>
+            </details>
+         </div>
+         <div id="marker-device-fields" hidden>
+            <div class="mb-2">
+               <label for="device-host" class="form-label mb-1">IP o nombre de host</label>
+               <input id="device-host" class="form-control form-control-sm" type="text" data-device-field="host" oninput="loteadorUI.updateMarkerDeviceDetails()">
+            </div>
+            <div class="mb-2">
+               <label for="device-model" class="form-label mb-1">Modelo</label>
+               <input id="device-model" class="form-control form-control-sm" type="text" data-device-field="model" oninput="loteadorUI.updateMarkerDeviceDetails()">
+            </div>
+            <div class="mb-2">
+               <label for="device-notes" class="form-label mb-1">Notas</label>
+               <textarea id="device-notes" class="form-control form-control-sm" rows="2" data-device-field="notes" oninput="loteadorUI.updateMarkerDeviceDetails()"></textarea>
+            </div>
+         </div>
+
+         <section id="network-links-panel" class="mb-2" aria-labelledby="network-links-title" hidden>
+            <h6 id="network-links-title" class="form-label mb-1">Conexiones</h6>
+            <div id="network-link-list" class="list-group small mb-1"></div>
+            <button id="network-link-start" type="button" class="btn btn-outline-primary btn-sm w-100" onclick="loteadorUI.startNetworkLink()">Conectar dispositivo</button>
+            <div id="network-link-editor" hidden>
+               <p id="network-link-hint" class="small mb-2" role="status">Selecciona otro dispositivo en el mapa.</p>
+               <div id="network-link-ports" hidden>
+                  <div class="mb-2">
+                     <label id="network-port-from-name" for="network-port-from" class="form-label mb-1">Puerto de origen</label>
+                     <input id="network-port-from" type="text" class="form-control form-control-sm" placeholder="Ej. Gi0/1">
+                  </div>
+                  <div class="mb-2">
+                     <label id="network-port-to-name" for="network-port-to" class="form-label mb-1">Puerto de destino</label>
+                     <input id="network-port-to" type="text" class="form-control form-control-sm" placeholder="Ej. LAN 1">
+                  </div>
+                  <button type="button" class="btn btn-primary btn-sm" onclick="loteadorUI.saveNetworkLink()">Guardar conexión</button>
+                  <button id="network-link-remove" type="button" class="btn btn-outline-danger btn-sm" onclick="loteadorUI.deleteNetworkLink()" hidden>Eliminar conexión</button>
+               </div>
+               <button type="button" class="btn btn-outline-secondary btn-sm mt-1" onclick="loteadorUI.cancelNetworkLink()">Cancelar conexión</button>
+            </div>
+         </section>
+
+         <div class="d-grid gap-1 mb-2">
+            <button type="button" class="btn btn-primary btn-sm" onclick="loteadorUI.applyPolygonLabel()">Aplicar etiqueta</button>
+            <button id="cancel-selection-style" type="button" class="btn btn-outline-secondary btn-sm" onclick="loteadorUI.cancelSelectionStyle()" disabled>Cancelar estilo</button>
+            <button id="selection-attendance" type="button" class="btn btn-success btn-sm" onclick="loteadorUI.toggleSelectionAttendance()">Marcar como atendida</button>
+         </div>
+
+         <fieldset id="selection-committed-controls">
+            <div class="mb-2">
+               <label class="form-label mb-1">Reclasificar a capa</label>
+               <div class="input-group input-group-sm">
+                  <select id="reclass-target" class="form-select form-select-sm">
+                     <option value="baches">Baches</option>
+                     <option value="luminarias">Luminarias</option>
+                     <option value="demarcaciones">Demarcaciones</option>
+                     <option value="trazado">Trazado</option>
+                  </select>
+                  <button class="btn btn-outline-secondary" type="button" onclick="loteadorUI.reclassifySelection()">Mover</button>
+               </div>
+            </div>
+            <button type="button" class="btn btn-outline-secondary btn-sm w-100" data-save-map onclick="loteadorUI.saveStores()">Guardar</button>
+            <div class="small mt-1" role="status" data-map-save-status></div>
+         </fieldset>
+      </div>
+   </div>
+   <div id="map"></div>
+   <div id="drawing-controls" role="group" aria-label="Controles de trazado" hidden>
+      <button type="button" class="drawing-confirm" title="Confirmar trazado" aria-label="Confirmar trazado" onclick="loteadorUI.finishDrawingDraft({ allowPartial: true })">✓</button>
+      <button type="button" class="drawing-cancel" title="Cancelar trazado" aria-label="Cancelar trazado" onclick="loteadorUI.clearDrawingDraft()">×</button>
+   </div>
+   </main>
+
+   <dialog id="map-access-dialog" class="rounded shadow border p-3" aria-labelledby="map-access-title">
+      <form id="map-access-form">
+         <h5 id="map-access-title">Abrir mapa compartido</h5>
+         <p id="map-access-legend" class="small"></p>
+         <label for="map-editor-key" class="form-label">Clave del mapa</label>
+         <input id="map-editor-key" type="password" class="form-control" autocomplete="current-password" required>
+         <div id="map-access-error" class="text-danger small mt-2" role="status"></div>
+         <div class="d-flex gap-2 mt-3">
+            <button type="submit" class="btn btn-primary btn-sm">Continuar</button>
+            <button type="button" class="btn btn-outline-secondary btn-sm" onclick="document.getElementById('map-access-dialog').close()">Cancelar</button>
+         </div>
+      </form>
+   </dialog>
+
+   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.2.0-beta1/dist/js/bootstrap.bundle.min.js" integrity="sha384-pprn3073KE6tl6bjs2QrFaJGz5/SUsLqktiwsUTF55Jfv3qYSDhgCecCxMW52nD2" crossorigin="anonymous"></script>
+</body>
+
+</html>

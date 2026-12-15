@@ -1,0 +1,40 @@
+@media screen {
+	html:has(body #shell > main),
+	body:has(#shell > main) {
+		overflow: hidden;
+	}
+
+	body:has(#shell > main) {
+		margin: 0;
+		padding: 0;
+	}
+
+	#shell:has(> main) {
+		box-sizing: border-box;
+		display: flex;
+		flex-direction: column;
+		width: 100%;
+		min-width: 0;
+		height: 100vh;
+		height: 100dvh;
+		overflow: clip;
+	}
+
+	#shell > :is(header, nav, footer, .page-menu) {
+		position: relative;
+		flex: none;
+		min-width: 0;
+	}
+
+	#shell > nav.navbar { width: 100%; }
+
+	#shell > main {
+		box-sizing: border-box;
+		flex: 1 1 0;
+		width: 100%;
+		min-width: 0;
+		min-height: 0;
+		overflow: auto;
+		overscroll-behavior: contain;
+	}
+}

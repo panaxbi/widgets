@@ -1,0 +1,55 @@
+# Loteador sobre Google Maps
+
+Componente XOver `px-loteador` para dibujar polígonos, colocar marcadores y vincular dispositivos. El editor se ejecuta en un iframe de mismo origen para mantener independientes su interfaz y el estado de cada instancia.
+
+En un proyecto que use la regla `^px-(.+) → /widgets/$1.xhtml`, como Neibora, el nombre se resuelve automáticamente. También se puede registrar de forma explícita en `manifest.sources`.
+
+```json
+{ "sources": { "px-loteador": "/widgets/loteador.xhtml" } }
+```
+
+En una vista XSLT, usa el namespace XHTML.
+
+```xml
+<px-loteador xmlns="http://www.w3.org/1999/xhtml"
+  config="/ruta/loteador.config.json" label="Mapa del desarrollo"
+  lat="22.1" lng="-100.9" zoom="19" />
+```
+
+El archivo de configuración pertenece al consumidor. Define `label`, `mapsKey` (clave de navegador autorizada para el dominio), `storageName` (identificador por desarrollo o mapa), `dataBase` (directorio de `stores.json` y los JSON de cada capa), `center` y `zoom`. Los atributos `lat`, `lng` y `zoom` de la instancia tienen prioridad sobre la vista inicial del archivo.
+
+Al montar <px-loteador>, estos atributos admiten los valores true y false. Cada opción está activa por omisión.
+
+| Atributo | Función |
+| --- | --- |
+| map-zoom | Botones para acercar y alejar el mapa. |
+| lot-dimensions | Dibujo, superficie, perímetro y medidas por lado en la tarjeta de selección. |
+| lot-zoom | Zoom del dibujo dentro de la tarjeta. Se puede arrastrar el dibujo al ampliarlo. Requiere lot-dimensions. |
+| drawing-shortcuts | Deshacer o rehacer al trazar o desplazar el polígono completo. Ctrl+Z deshace y Ctrl+Y o Ctrl+Mayús+Z rehace. |
+| center-polygon | Botón Centrar polígono en la tarjeta de selección. |
+| polygon-label-zoom | Selecciona y encuadra el polígono al pulsar su etiqueta en el mapa. |
+| duplicate-polygon | Permite duplicar el polígono seleccionado en su capa. |
+
+```xml
+<px-loteador xmlns="http://www.w3.org/1999/xhtml"
+  config="/ruta/loteador.config.json" map-zoom="true"
+  lot-dimensions="true" lot-zoom="true" drawing-shortcuts="false" />
+```
+
+El editor entiende las capas de puntos y polígonos de San Leonel, incluidas las etiquetas, los estilos y los enlaces entre dispositivos. Sin `sharedApi`, **Guardar** conserva el mapa en el navegador. Para persistencia compartida, `sharedApi` debe ser una URL HTTPS del mismo sitio que implemente el intercambio de revisiones de `mapa.asp` y su autenticación. La clave de edición compartida se introduce en la interfaz y se conserva en la sesión de la pestaña. **Guardar en este navegador** guarda un borrador sin clave ni conexión a la API. El borrador se recupera al recargar y conserva la revisión compartida desde la que se editó.
+
+El editor independiente está en `/widgets/loteador/editor.html?config=/ruta/loteador.config.json`. Para mostrarlo a toda altura en un contenedor, establece `--loteador-height` en el componente. El loteador residencial existente de Neibora sigue leyendo su fuente XOver y no requiere cambios para usar este editor en otra vista.
+
+En despliegues independientes, publica esta carpeta bajo el mismo origen que el archivo de configuración y la API. IIS en San Leonel sirve el editor desde /loteador/widget/ mediante una unión de directorios a esta carpeta. Al trasladar el sitio a otro servidor, configura esa ruta para servir el editor compartido.
+
+La ruta predeterminada del editor es /widgets/loteador/editor.html. Si el sitio usa otra ruta del mismo origen, declárala en el atributo editor. El atributo center acepta el formato latitud,longitud de los enlaces previos de San Leonel.
+
+San Leonel registra el componente en loteador.manifest.json. Su publicación sirve px-loteador.xhtml desde la plantilla compartida widgets/loteador.xhtml y xo.js desde el runtime de XOver. En el servidor actual esas dos rutas se publican mediante enlaces físicos. Si se reemplaza por completo un archivo de origen, vuelve a asociar su enlace en el sitio.
+
+## Distribución entre sitios XOver
+
+La fuente del componente está en widgets/loteador.xhtml y widgets/loteador/. El sitio consumidor mantiene su manifest, su configuración y sus datos. El editor y la configuración se sirven bajo el mismo origen.
+
+San Leonel sirve directamente los archivos compartidos. Para un sitio con publicación estática, el Cotizador usa scripts/sync_loteador.py para generar la copia que se publica. Ejecuta python scripts/sync_loteador.py --source RUTA_A_WIDGETS desde el Cotizador. El script registra los cuatro archivos distribuidos en widget.lock.json. Ejecuta python scripts/sync_loteador.py --check antes de publicar para detectar cambios fuera de esa versión. También puedes pasar --source al verificar para comprobar la copia frente a un checkout concreto.
+
+Para liberar una versión en varios sitios, usa el mismo checkout de widgets fijado a un commit o una etiqueta y distribuye juntos la plantilla, el HTML, el CSS y el JavaScript. La configuración de cada sitio y sus extensiones se mantienen fuera de esos cuatro archivos.

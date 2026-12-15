@@ -90,3 +90,39 @@ Use `card:widget` on an item, `card:content` to supply its body, and
 events configured by the application in the scope of the collection and
 item respectively. The component guide includes an import example, the
 available CSS properties and the browser test. [Collection card](collection-card/collection-card.md)
+
+## Loading indicators
+
+Register `loader.xhtml` as `px-loader` in the XOver manifest when a view
+needs the shared request overlay. Attach the widget to the matching
+request's `trackers` set. The view owns any status text and the widget's
+placement. A continuation can carry more than one tracker, such as an
+inline indicator and a toast.
+
+For a document-level indicator, track the seed request and remove the
+overlay when it finishes. Autofactura uses its own `loading.js` to select
+the stylesheet and delay the overlay for short requests.
+
+## Login card
+
+Set the XSLT parameter `login:card` to `true()` to use the card layout.
+Set `login:card-logo` and `login:card-logo-alt` for the application brand.
+Override `login:card-form` to keep an application-specific submit handler.
+The default layout remains available when the parameter is omitted.
+
+Configure account links with `login-signup-url`, `login-reset-url`,
+`login-switch-account-url` and `login-help-url` in the site metadata.
+Leave unused routes empty. The provider section depends on the configured
+sign-in options.
+
+## Shell and navigation
+
+The shell loads `shell/layout.css` for the shared layout. Keep module
+content inside `main` so it remains visible in fullscreen mode. Use the
+fullscreen button to enter the view and Escape or browser Back to leave it.
+
+## Interactive components
+
+The manifest registers [px-loteador](loteador/README.md) and
+[px-place-guide](place-guide/README.md). Each guide describes its local
+demo. The place guide demo serves its template as HTML.

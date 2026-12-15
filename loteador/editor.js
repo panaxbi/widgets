@@ -1,0 +1,2573 @@
+'use strict';
+
+function sameOriginUrl(value) {
+	 const url = new URL(value, window.location.href);
+	 if (url.origin !== window.location.origin) throw new Error('La configuración del loteador debe usar el mismo origen.');
+	 return url;
+}
+
+async function loadLoteador() {
+	 const configPath = new URLSearchParams(location.search).get('config');
+	 if (!configPath) throw new Error('Indica la configuración de este loteador.');
+	 const configUrl = sameOriginUrl(configPath);
+	 const response = await fetch(configUrl);
+	 if (!response.ok) throw new Error('No se pudo cargar la configuración del loteador.');
+	 const settings = await response.json();
+	 if (settings.projectMode) {
+		 const id = configUrl.searchParams.get('project');
+		 if (!id || !/^[a-f0-9-]{36}$/i.test(id)) throw new Error('Proyecto no válido.');
+		 settings.storageName = (settings.projectStoragePrefix || settings.storageName || 'panax') + '-' + id;
+		 if (settings.mapsKeyStorage) {
+				settings.mapsKey = localStorage.getItem(settings.mapsKeyStorage) || settings.mapsKey;
+		 }
+		 settings.parcelOnly = configUrl.searchParams.get('parcelOnly') === '1';
+	 }
+	 if (settings.tileBackend && (!settings.mapsKey || configUrl.searchParams.get('tiles') === '1')) {
+       const provider = sameOriginUrl(settings.tileBackend);
+       if (!window.createLeafletBackend) await import(provider.href);
+       mountLoteador(settings, window.createLeafletBackend(window.L));
+       return;
+   }
+   if (!settings.mapsKey) throw new Error('La configuración requiere una clave de Google Maps.');
+	 mountLoteador(settings);
+}
+
+function mountLoteador(settings, backend) {
+    let maps = backend;
+	const features = new URLSearchParams(location.search);
+	const featureEnabled = name => features.get(name) !== 'false';
+	var map;
+	var geocoder;
+	var storesRepoLoaded = false;
+	let storesRepoLoad;
+	let savedMapRevision = 0;
+	let savingMap = false;
+	let savedGeometry;
+	let drawingWithButton = false;
+	const dataBase = sameOriginUrl(settings.dataBase || './');
+	const projectLayer = settings.projectLayer || 'trazado';
+	const sharedApi = settings.sharedApi ? sameOriginUrl(settings.sharedApi) : null;
+	const usesSharedMap = !!sharedApi && location.protocol === 'https:';
+	const storageName = settings.storageName || 'panax';
+	const storagePrefix = storageName + ':loteador:';
+	const sharedMapKeyName = storagePrefix + 'shared-key';
+	const openServerCopyFlag = storagePrefix + 'open-server-copy';
+	let sharedMapKey = usesSharedMap ? sessionStorage.getItem(sharedMapKeyName) : null;
+	let sharedMapRevision = null;
+	let mapAccessIntent = 'open';
+	let mapAccessAttempt = 0;
+	const markerPreferenceKey = storagePrefix + 'ultimo-marcador';
+	let markerPreference = { markerStyle: 'default' };
+	var showStreetNames = false;
+
+	// Cada store representa una capa lógica
+	var stores = {
+		 trazado: { name: 'trazado', type: 'polygon', layer: [], visible: true, loaded: false }
+	};
+
+	// Capa activa para edición
+	var currentStore = 'trazado';
+	var last_selection = null;
+	var selectedItems = [];
+	let selectHls;
+	let drawingOrigin = null;
+	let polygonDraft = null;
+	const drawingHistory = [];
+	const drawingRedo = [];
+	const polygonMoves = new WeakMap();
+	let drawingPointer = null;
+	const handledMapContextMenus = new WeakSet();
+	let selectionStyleBeforeChange = null;
+	let networkLinkDraft = null;
+	const networkMarkers = new Map();
+	const networkLinks = [];
+	const markerStyles = {
+		 default: { name: 'Predeterminado', image: 'https://maps.gstatic.com/mapfiles/api-3/images/spotlight-poi-dotless3.png' },
+		 router: { name: 'Router', device: true, glyph: 'M9 14h14v8H9Zm3 4h1m3 0h1m3 0h1M11 14V9m10 5V9' },
+		 switch: { name: 'Switch', device: true, glyph: 'M8 12h16v10H8Zm3 4h2v3h-2zm4 0h2v3h-2zm4 0h2v3h-2z' },
+		 accessPoint: { name: 'Punto de acceso', device: true, glyph: 'M8 12a12 12 0 0 1 16 0m-13 3a7.5 7.5 0 0 1 10 0m-7 3a3 3 0 0 1 4 0m-2 3v.2' },
+		 firewall: { name: 'Firewall', device: true, glyph: 'M9 10h14v12H9zm0 4h14M9 18h14m-9-8v4m4 0v4m-4 0v4' },
+		 server: { name: 'Servidor', device: true, glyph: 'M9 9h14v6H9zm0 9h14v6H9zm3-6h1m-1 9h1m4-9h3m-3 9h3' },
+		 lock: { name: 'Chapa electr\u00f3nica', device: true, glyph: 'M10 15h12v9H10zm2 0v-4a4 4 0 0 1 8 0v4m-4 3v3' },
+		 reader: { name: 'Lector', device: true, glyph: 'M10 8h12v16H10zm3 4a4 4 0 0 1 6 0m-4 3h2m-3 5h4' },
+		 button: { name: 'Bot\u00f3n', device: true, glyph: 'M9 9h14v14H9zm7 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z' },
+		 qr: { name: 'QR', device: true, glyph: 'M9 9h5v5H9zm9 0h5v5h-5zm-9 9h5v5H9zm9 0h2v2h3v3h-4m4-6v.5' },
+		 custom: { name: 'Pin personalizable', glyph: 'M16 12a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z' },
+		 red: { name: 'Rojo', file: 'red-dot.png' },
+		 green: { name: 'Verde (atendida)', file: 'green-dot.png' },
+		 yellow: { name: 'Amarillo', file: 'yellow-dot.png' },
+		 blue: { name: 'Azul', file: 'blue-dot.png' },
+		 caution: { name: 'Precauci\u00f3n', file: 'caution.png' },
+		 info: { name: 'Informaci\u00f3n', file: 'info.png' },
+		 parking: { name: 'Estacionamiento', file: 'parkinglot.png' }
+	};
+	const defaultMarkerColors = { fillColor: '#36688f', strokeColor: '#ffffff' };
+
+	async function setCurrentStore(name) {
+		 if (!stores[name]) return;
+		 if (name !== currentStore) clearDrawingDraft();
+		 currentStore = name;
+		 var label = document.getElementById('current-store-label');
+		 if (label) label.textContent = name;
+		 await ensureStoreLoaded(name);
+		 // al activar una capa para edición, asegurar que quede visible
+		 stores[name].visible = true;
+		 refreshStoreVisibility();
+	}
+
+	function refreshStoreVisibility() {
+		 if (!map) return;
+		 for (const name in stores) {
+				const store = stores[name];
+				const visible = !!store.visible;
+				for (const shape of store.layer) {
+					 shape.setMap(visible ? map : null);
+					 if (shape instanceof maps.Polygon) {
+							if (shape.labelMarker) {
+								 shape.labelMarker.setMap(visible ? map : null);
+							} else if (visible && shape.label) {
+								 updatePolygonLabelMarker(shape);
+							}
+					 }
+				}
+		 }
+		 updateLayerVisibilityControls();
+		 refreshNetworkLinks();
+	}
+
+	async function loadStore(name, data) {
+		 const store = stores[name];
+		 if (!store) return;
+		 if (store.loaded) return;
+
+		 data = data || (settings.projectMode ? [] : await loadData(name));
+		 if (!data) {
+				store.loaded = true;
+				return;
+		 }
+
+		 try {
+				if (data.constructor === [].constructor) {
+					 for (const el of data) {
+							if (store.type === 'marker') {
+								 initMarker(el, store.layer);
+							} else {
+								 initLayer(el, store.layer);
+							}
+					 }
+				} else if (data.constructor === {}.constructor) {
+					 for (const childName in data) {
+							loadStore(childName, data[childName]);
+					 }
+				}
+		 } catch (e) {
+				console.warn('No data para store', name, e);
+		 }
+		 store.loaded = true;
+	}
+
+	function loadStoresRepo() {
+		 return storesRepoLoad ??= readStoresRepo();
+	}
+
+	async function readStoresRepo() {
+		 let saved;
+		 try {
+				saved = await browserMapSnapshot();
+		 } catch (error) {
+				console.warn('No se pudo leer la copia del navegador.', error);
+				setMapStatus('No se pudo leer el mapa guardado en este navegador.', true);
+		 }
+
+		 if (sharedApi && !usesSharedMap && !saved) {
+				if (window.parent === window) location.replace(secureMapUrl());
+				else window.parent.postMessage({ type: 'px-loteador:https' }, location.origin);
+				return;
+		 }
+		 savedMapRevision = saved?.revision ?? 0;
+		 if (settings.projectMode && saved?.view) {
+			 map.setCenter({ lat: saved.view.lat, lng: saved.view.lng });
+			 map.setZoom(saved.view.zoom);
+		 }
+		 // A local draft keeps the server revision it was edited from, even across sessions.
+		 const useLocalDraft = usesSharedMap && saved?.pendingPublish && !sessionStorage.getItem(openServerCopyFlag);
+		 if (useLocalDraft) {
+				sharedMapRevision = saved.baseSharedRevision ?? null;
+				setMapStatus('Copia local cargada. Tus cambios quedan guardados en este navegador.');
+		 } else if (usesSharedMap && sharedMapKey) {
+				try {
+					 const shared = await readSharedMap(sharedMapKey);
+					 sharedMapRevision = shared.revision;
+					 if (shared.snapshot) {
+							saved = shared.snapshot;
+							setMapStatus('Mapa cargado desde el servidor.');
+					 }
+				} catch (error) {
+					 setMapStatus(error.message, true);
+				}
+		 }
+
+		 let config = saved?.config;
+		 if (saved) {
+				currentStore = saved.currentStore;
+		 } else {
+				try {
+					 config = settings.projectMode ? { [projectLayer]: { type: 'polygon', visible: true } } : await loadData('stores');
+				} catch (error) {
+					 console.warn('No se pudo cargar stores.json.', error);
+				}
+		 }
+
+		 // Si existe un stores.json válido, construir las capas dinámicamente
+		 if (config && config.constructor === {}.constructor) {
+				const newStores = Object.create(null);
+				for (const name in config) {
+					 const def = config[name] || {};
+					 newStores[name] = {
+							name,
+							type: def.type || 'polygon',
+							layer: [],
+							visible: !!def.visible,
+							loaded: false
+					 };
+				}
+				stores = newStores;
+		 }
+
+		 if (!Object.hasOwn(stores, currentStore)) {
+				currentStore = Object.keys(stores)[0] || 'trazado';
+		 }
+		 const label = document.getElementById('current-store-label');
+		 if (label) label.textContent = currentStore;
+
+		 for (const name in stores) {
+				await loadStore(name, saved?.layers[name]);
+		 }
+
+		 storesRepoLoaded = true;
+		 if (saved && !usesSharedMap) setMapStatus('Mapa guardado en este navegador.');
+
+		 // Refrescar UI dependiente de stores
+		 if (typeof renderLayersList === 'function') renderLayersList();
+		 if (typeof rebuildReclassSelect === 'function') rebuildReclassSelect();
+	}
+
+	async function ensureStoreLoaded(name) {
+		 await loadStoresRepo();
+		 const store = stores[name];
+		 if (!store) return null;
+		 if (store.loaded) return store.layer;
+
+		 if (settings.projectMode) {
+			 store.loaded = true;
+			 return store.layer;
+		 }
+		 // Fallback legacy: archivo individual por store
+		 let data;
+		 try {
+				data = await loadData(store.name);
+		 } catch (e) {
+				console.warn('No data para store', name, e);
+		 }
+
+		 if (data) {
+				for (const el of data) {
+					 if (store.type === 'marker') {
+							initMarker(el, store.layer);
+					 } else {
+							initLayer(el, store.layer);
+					 }
+				}
+				store.loaded = true;
+		 }
+
+		 return store.layer;
+	}
+
+	// Compatibilidad de menú, sólo cambian la capa activa
+	async function toggleStore(name) {
+		 return setCurrentStore(name);
+	}
+
+	async function toggleStoreVisibility(name) {
+		 const store = stores[name];
+		 if (!store) return;
+		 await ensureStoreLoaded(name);
+		 store.visible = !store.visible;
+		 refreshStoreVisibility();
+	}
+
+	function captureMapSnapshot() {
+		 const entries = Object.entries(stores);
+		 const config = Object.fromEntries(entries.map(([name, store]) => [
+				name, { type: store.type, visible: !!store.visible }
+		 ]));
+		 const layers = Object.fromEntries(entries.map(([name, store]) => [name, getAllCoordinates(store.layer)]));
+		 return { currentStore, config, layers };
+	}
+
+	// The revision check and the write run in the same transaction.
+	function browserMapSnapshot(snapshot) {
+		 return new Promise((resolve, reject) => {
+				const open = indexedDB.open(storageName + '-loteador', 1);
+				open.onupgradeneeded = () => open.result.createObjectStore('mapas');
+				open.onerror = () => reject(open.error);
+				open.onsuccess = () => {
+					 const db = open.result;
+					 const tx = db.transaction('mapas', snapshot ? 'readwrite' : 'readonly');
+					 const store = tx.objectStore('mapas');
+					 const read = store.get('mapa-actual');
+					 let result;
+					 let conflict = false;
+					 tx.oncomplete = () => {
+							db.close();
+							resolve(result);
+					 };
+					 tx.onabort = () => {
+							db.close();
+							if (conflict) {
+								 const error = new Error('Otra pesta\u00f1a guard\u00f3 cambios. Descarga tu copia o recarga antes de volver a guardar.');
+								 error.name = 'MapSaveConflict';
+								 reject(error);
+							} else {
+								 reject(tx.error);
+							}
+					 };
+					 read.onsuccess = () => {
+							result = read.result;
+							if (!snapshot) return;
+							if ((result?.revision ?? 0) !== savedMapRevision) {
+								 conflict = true;
+								 tx.abort();
+								 return;
+							}
+							result = { ...snapshot, revision: savedMapRevision + 1 };
+							store.put(result, 'mapa-actual');
+					 };
+				};
+		 });
+	}
+
+	function setMapStatus(message, error = false) {
+		 for (const status of document.querySelectorAll('[data-map-save-status]')) {
+				status.textContent = message;
+				status.classList.toggle('text-danger', error);
+				status.classList.toggle('text-muted', !error);
+		 }
+	}
+
+	function mapServerError(status) {
+		 if (status === 401) return new Error('Clave incorrecta. Verifica la clave del mapa.');
+		 if (status === 409) return new Error('Otra pesta\u00f1a o equipo guard\u00f3 cambios. Guarda tus cambios en este navegador antes de abrir la versi\u00f3n del servidor.');
+		 if (status === 413) return new Error('El mapa excede el tama\u00f1o admitido por el servidor.');
+		 return new Error('El servidor no pudo completar la operaci\u00f3n (' + status + ').');
+	}
+
+	async function sharedMapRequest(key, options = {}) {
+		 const endpoint = new URL(sharedApi);
+		 if (options.query) {
+				for (const [name, value] of new URLSearchParams(options.query)) endpoint.searchParams.set(name, value);
+		 }
+		 const response = await fetch(endpoint, {
+				method: options.method || 'GET',
+				cache: 'no-store',
+				body: options.body,
+				headers: { 'X-Map-Key': key, ...options.headers }
+		 });
+		 if (!response.ok) throw mapServerError(response.status);
+		 return response;
+	}
+
+	async function readSharedMap(key) {
+		 const response = await sharedMapRequest(key);
+		 const revision = Number(response.headers.get('X-Map-Revision'));
+		 const snapshot = response.status === 204 ? null : await response.json();
+		 return { revision, snapshot };
+	}
+
+	async function writeSharedMap(snapshot) {
+		 const bytes = new TextEncoder().encode(JSON.stringify(snapshot));
+		 if (bytes.length > 8 * 1024 * 1024) throw mapServerError(413);
+		 const chunkSize = 120000;
+		 const count = Math.ceil(bytes.length / chunkSize);
+		 const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+		 const headers = { 'X-Map-Revision': String(sharedMapRevision) };
+		 for (let part = 0; part < count; part++) {
+				await sharedMapRequest(sharedMapKey, {
+					 method: 'POST',
+					 query: '?action=part&id=' + id + '&count=' + count + '&part=' + part,
+					 headers,
+					 body: bytes.subarray(part * chunkSize, (part + 1) * chunkSize)
+				});
+		 }
+		 const response = await sharedMapRequest(sharedMapKey, {
+				method: 'POST',
+				query: '?action=commit&id=' + id + '&count=' + count,
+				headers
+		 });
+		 sharedMapRevision = Number(response.headers.get('X-Map-Revision'));
+	}
+
+	function showSharedMapAccess(intent) {
+		 mapAccessIntent = intent;
+		 mapAccessAttempt++;
+		 document.querySelector('#map-access-form [type=submit]').disabled = false;
+		 document.getElementById('map-access-title').textContent = intent === 'save'
+				? 'Guardar mapa compartido' : 'Abrir mapa compartido';
+		 document.getElementById('map-access-legend').textContent = intent === 'save'
+				? 'Autoriza el guardado en el servidor.' : 'Carga la versi\u00f3n guardada en el servidor.';
+		 document.getElementById('map-access-error').textContent = '';
+		 document.getElementById('map-editor-key').value = '';
+		 document.getElementById('map-access-local-actions').hidden = intent !== 'save';
+		 document.getElementById('map-access-dialog').showModal();
+	}
+
+	async function submitSharedMapAccess(event) {
+		 event.preventDefault();
+		 const form = event.currentTarget;
+		 const dialog = form.closest('dialog');
+		 const attempt = ++mapAccessAttempt;
+		 const keyInput = document.getElementById('map-editor-key');
+		 const key = keyInput.value.trim();
+		 const submitButton = form.querySelector('[type=submit]');
+		 submitButton.disabled = true;
+		 try {
+				const shared = await readSharedMap(key);
+				if (!dialog.open || attempt !== mapAccessAttempt) return;
+				if (mapAccessIntent === 'save' && sharedMapRevision === null && shared.revision > 0) {
+					 throw new Error('Ya hay una copia compartida. Puedes guardar tus cambios en este navegador o descargar un respaldo.');
+				}
+				sharedMapKey = key;
+				sessionStorage.setItem(sharedMapKeyName, key);
+				dialog.close();
+				if (mapAccessIntent === 'open') {
+					 sessionStorage.setItem(openServerCopyFlag, '1');
+					 window.location.reload();
+					 return;
+				}
+				sharedMapRevision ??= shared.revision;
+				await saveStores();
+		 } catch (error) {
+				if (dialog.open && attempt === mapAccessAttempt) {
+					 document.getElementById('map-access-error').textContent = error.message;
+				}
+		 } finally {
+				if (attempt === mapAccessAttempt) {
+					 submitButton.disabled = false;
+					 keyInput.value = '';
+				}
+		 }
+	}
+
+	function secureMapUrl() {
+		 const url = new URL(location.href);
+		 url.protocol = 'https:';
+		 return url.href;
+	}
+
+	function initSharedMap() {
+		 document.getElementById('map-access-form').addEventListener('submit', submitSharedMapAccess);
+		 const dialog = document.getElementById('map-access-dialog');
+		 dialog.querySelector('form').insertAdjacentHTML('beforeend', `
+				<div id="map-access-local-actions" class="mt-2" hidden>
+					 <button type="button" class="btn btn-outline-primary btn-sm mt-1" data-save-local>Guardar en este navegador</button>
+					 <button type="button" class="btn btn-outline-secondary btn-sm mt-1" id="map-download-backup">Descargar respaldo</button>
+				</div>`);
+		 dialog.querySelector('#map-download-backup').addEventListener('click', downloadMapBackup);
+		 dialog.querySelector('[data-save-local]').addEventListener('click', async () => {
+				mapAccessAttempt++;
+				dialog.querySelector('[type=submit]').disabled = false;
+				document.getElementById('map-editor-key').value = '';
+				if (await saveStores(true)) dialog.close();
+		 });
+
+		 if (usesSharedMap) {
+				document.getElementById('map-access-open').hidden = false;
+				for (const button of document.querySelectorAll('[data-save-map]')) {
+					 button.insertAdjacentHTML('afterend',
+							'<button type="button" class="btn btn-outline-secondary btn-sm" data-save-local>Guardar en este navegador</button>');
+					 if (button.classList.contains('w-100')) button.nextElementSibling.classList.add('w-100', 'mt-1');
+					 button.nextElementSibling.addEventListener('click', () => saveStores(true));
+				}
+		 } else if (sharedApi) {
+				const link = document.getElementById('map-https-link');
+				link.href = secureMapUrl();
+				link.target = window.parent === window ? '_self' : '_parent';
+				if (window.parent !== window) {
+					 link.addEventListener('click', event => {
+							event.preventDefault();
+							window.parent.postMessage({ type: 'px-loteador:https' }, location.origin);
+					 });
+				}
+				document.getElementById('http-map-banner').hidden = false;
+				for (const button of document.querySelectorAll('[data-save-map]')) button.textContent = 'Guardar copia local';
+		 }
+	}
+
+	function hasUnsavedChanges() {
+		 if (!settings.projectMode || !storesRepoLoaded) return false;
+		 if (drawingOrigin || savingMap) return true;
+		 if (last_selection) applyPolygonLabel();
+		 return JSON.stringify(captureMapSnapshot()) !== savedGeometry;
+	}
+
+	async function saveStores(localOnly = false) {
+		 if (drawingOrigin || savingMap || !storesRepoLoaded) return false;
+		 const publish = usesSharedMap && !localOnly;
+		 if (publish && (!sharedMapKey || sharedMapRevision === null)) {
+				showSharedMapAccess('save');
+				return false;
+		 }
+		 if (last_selection) applyPolygonLabel();
+		 savingMap = true;
+		 setMapStatus('Guardando…');
+		 try {
+				const snapshot = captureMapSnapshot();
+				if (settings.projectMode) {
+					 const center = map.getCenter();
+					 snapshot.view = { lat: center.lat(), lng: center.lng(), zoom: map.getZoom() };
+				}
+				if (publish) {
+					 await writeSharedMap(snapshot);
+					 try {
+							const saved = await browserMapSnapshot(snapshot);
+							savedMapRevision = saved.revision;
+					 } catch (backupError) {
+							console.warn('No se pudo actualizar la copia local.', backupError);
+					 }
+					 setMapStatus('Mapa guardado en el servidor.');
+				} else {
+					 const draft = usesSharedMap
+							? { ...snapshot, pendingPublish: true, baseSharedRevision: sharedMapRevision }
+							: snapshot;
+					 const saved = await browserMapSnapshot(draft);
+					 savedMapRevision = saved.revision;
+					 if (usesSharedMap) sessionStorage.removeItem(openServerCopyFlag);
+					 setMapStatus('Mapa guardado en este navegador.');
+				}
+				if (settings.projectMode) {
+					 const { currentStore, config, layers } = snapshot;
+					 savedGeometry = JSON.stringify({ currentStore, config, layers });
+				}
+				resetSelectionStyleChanges();
+				updateSelectionPanelListing();
+				return true;
+		 } catch (error) {
+				console.error('No se pudo guardar el mapa.', error);
+				const message = publish || error?.name === 'MapSaveConflict'
+					 ? error.message : 'No se pudo guardar en este navegador. Puedes descargar una copia JSON.';
+				const dialog = document.getElementById('map-access-dialog');
+				if (dialog.open) document.getElementById('map-access-error').textContent = message;
+				setMapStatus(message, true);
+				return false;
+		 } finally {
+				savingMap = false;
+		 }
+	}
+
+	function downloadMapBackup() {
+		 if (!storesRepoLoaded) return;
+		 if (last_selection) applyPolygonLabel();
+		 const backup = { format: 'panax-loteador-v1', ...captureMapSnapshot() };
+		 download(JSON.stringify(backup), 'mapa-loteador.json', 'application/json');
+	}
+
+	function exportStores() {
+		 if (!storesRepoLoaded) return;
+		 const { config, layers } = captureMapSnapshot();
+		 download(JSON.stringify(config), 'stores.json', 'application/json');
+		 for (const [name, layer] of Object.entries(layers)) {
+				download(JSON.stringify(layer), name + '.json', 'application/json');
+		 }
+	}
+
+	async function restoreStores(fileInput) {
+		 const files = Array.from(fileInput.files);
+		 fileInput.value = '';
+		 if (!files.length || savingMap || drawingOrigin || !storesRepoLoaded) return;
+
+		 savingMap = true;
+		 try {
+				const data = new Map();
+				for (const file of files) {
+					 const name = file.name.replace(/(?: \(\d+\))?\.json$/i, '');
+					 if (data.has(name)) throw new Error('Selecciona una sola copia de cada archivo JSON.');
+					 data.set(name, JSON.parse(await file.text()));
+				}
+				const entry = files.length === 1 ? data.values().next().value : null;
+				const backup = ['panax-loteador-v1', 'sanleonel-loteador-v1'].includes(entry?.format) ? entry : null;
+				const config = backup?.config ?? data.get('stores');
+				if (!config || Array.isArray(config) || typeof config !== 'object') {
+					 throw new Error('Selecciona stores.json junto con los archivos JSON de sus capas.');
+				}
+				const names = Object.keys(config);
+				const layers = backup?.layers ?? Object.fromEntries(data);
+				const missing = names.find(name => !Array.isArray(layers[name]));
+				if (missing) throw new Error('Falta el archivo de la capa ' + missing + '.json.');
+				if (!confirm('\u00bfRecuperar este mapa? Se reemplazar\u00e1 la copia guardada en este navegador.')) return;
+
+				await browserMapSnapshot({
+					 currentStore: names.includes(backup?.currentStore) ? backup.currentStore : (names.includes(currentStore) ? currentStore : names[0]),
+					 config,
+					 layers: Object.fromEntries(names.map(name => [name, layers[name]])),
+					 pendingPublish: usesSharedMap,
+					 baseSharedRevision: sharedMapRevision
+				});
+				if (usesSharedMap) sessionStorage.removeItem(openServerCopyFlag);
+				window.location.reload();
+		 } catch (error) {
+				setMapStatus(error?.message || 'No se pudieron recuperar los archivos JSON.', true);
+		 } finally {
+				savingMap = false;
+		 }
+	}
+
+	function loadData(set_name = 'elements') {
+		 return fetch(new URL(encodeURIComponent(set_name) + '.json', dataBase)).then(response => {
+				if (response.status === 404) return null;
+				if (!response.ok) throw new Error('No se pudo cargar la capa ' + set_name);
+				return response.json();
+		 });
+	}
+
+	function toggleStreetNames() {
+		 if (!map) return;
+		 showStreetNames = !showStreetNames;
+		 map.setMapTypeId(showStreetNames ? 'hybrid' : 'satellite');
+	}
+
+	async function toggleDemarcaciones() {
+		 return toggleStoreVisibility('demarcaciones');
+	}
+
+	async function toggleBaches() {
+		 return toggleStoreVisibility('baches');
+	}
+
+	async function toggleLuminarias() {
+		 return toggleStoreVisibility('luminarias');
+	}
+
+	async function toggleSelection() {
+		 // hook para "Solicitar pipa" u otros reportes
+	}
+
+	async function initMap() {
+		 const params = new URLSearchParams(window.location.search);
+		 const coordinates = params.has('center')
+				? params.get('center').split(',')
+				: [params.get('lat'), params.get('lng')];
+		 const [lat, lng] = coordinates.map(value => Number(value?.trim() || NaN));
+		 const center = coordinates.length === 2 && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
+				? { lat, lng }
+				: settings.center || { lat: 0, lng: 0 };
+		 const zoomParam = params.get('zoom')?.trim() || '';
+		 const zoom = /^\d{1,2}(?:\.\d+)?$/.test(zoomParam) && Number(zoomParam) <= 22 ? Number(zoomParam) : (settings.zoom ?? 17);
+
+		 map = new maps.Map(document.getElementById('map'), {
+				zoom,
+				center,
+				streetViewControl: false,
+				cameraControl: false,
+				zoomControl: false,
+				tilt: 0,
+				mapTypeId: 'satellite'
+		 });
+
+		 if (featureEnabled('map-zoom')) {
+				map.getDiv().insertAdjacentHTML('afterend', `
+   <div id="map-zoom-controls" class="btn-group-vertical shadow-sm" role="group" aria-label="Zoom del mapa">
+      <button type="button" class="btn btn-light" aria-label="Acercar" title="Acercar" data-zoom-step="1">+</button>
+      <button type="button" class="btn btn-light" aria-label="Alejar" title="Alejar" data-zoom-step="-1">−</button>
+   </div>`);
+				document.getElementById('map-zoom-controls').addEventListener('click', event => {
+					 const button = event.target.closest('button[data-zoom-step]');
+					 if (button) map.setZoom(map.getZoom() + Number(button.dataset.zoomStep));
+				});
+		 }
+		 map.addListener('idle', updateMapViewUrl);
+		 bindDrawingHistory(map.getDiv());
+		 geocoder = maps.Geocoder ? new maps.Geocoder() : null;
+		 if (settings.projectMode) bindMapSearch();
+
+		 // Cargar stores completos
+		 await loadStoresRepo();
+
+		 maps.event.addListener(map, "click", function (event) {
+				if (networkLinkDraft) {
+					 event.stop();
+					 return;
+				}
+				if (drawingOrigin) {
+					 event.stop();
+					 addPolygonVertex(event.latLng);
+					 return;
+				}
+
+				if (drawingWithButton) beginDrawing(event.latLng);
+				else unselect(last_selection);
+		 });
+
+		 map.addListener("contextmenu", toggleDrawing);
+
+		 // Mostrar capas según su bandera visible
+		 refreshStoreVisibility();
+		 if (settings.projectMode) {
+			 savedGeometry = JSON.stringify(captureMapSnapshot());
+			 if (settings.parcelExtension) {
+				 import(sameOriginUrl(settings.parcelExtension).href)
+					 .then(() => {
+						 selectHls = window.mountParcelHls(map, maps);
+						 updateHlsSelection();
+					 })
+					 .catch(error => console.warn('No se cargó la extensión del loteador.', error));
+			 }
+			 if (new URL(params.get('config'), location.href).searchParams.get('selectParcel') === '1') {
+				 const parcel = stores[projectLayer]?.layer.find(shape => shape instanceof maps.Polygon);
+				 if (parcel && stores.Predios.visible) {
+					 selectShape.call(parcel);
+					 if (settings.parcelOnly) zoomToPolygon(parcel);
+				 }
+			 }
+			 window.parent.postMessage({ type: 'px-loteador:project-ready' }, location.origin);
+		 }
+	}
+
+	function zoomToPolygon(polygon) {
+		 const bounds = new maps.LatLngBounds();
+		 polygon.getPaths().forEach(path => path.forEach(point => bounds.extend(point)));
+		 if (bounds.isEmpty()) return;
+
+		 const panel = document.getElementById('polygon-panel');
+		 const mapElement = map.getDiv();
+		 const panelWidth = Math.min(panel.offsetWidth, Math.floor(mapElement.clientWidth * .46));
+		 map.fitBounds(bounds, {
+				top: 60, left: 24, right: panelWidth ? panelWidth + 36 : 24, bottom: 48
+		 });
+	}
+
+	function bindMapSearch() {
+		 const form = document.getElementById('map-search');
+		 const input = document.getElementById('map-search-query');
+		 const status = document.getElementById('map-search-status');
+		 let searchRevision = 0;
+		 form.hidden = false;
+		 input.addEventListener('input', () => {
+				searchRevision++;
+				status.textContent = '';
+		 });
+		 form.addEventListener('submit', async event => {
+				event.preventDefault();
+				const revision = ++searchRevision;
+				const query = input.value.trim();
+				if (!query) {
+					 status.textContent = 'Escribe un domicilio o un par de coordenadas.';
+					 return;
+				}
+
+				const coordinates = query.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*[,;]\s*|\s+)([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/);
+				if (coordinates) {
+					 const lat = Number(coordinates[1]);
+					 const lng = Number(coordinates[2]);
+					 if (Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+							status.textContent = 'Usa una latitud entre −90 y 90 y una longitud entre −180 y 180.';
+							return;
+					 }
+					 map.moveCamera({ center: { lat, lng }, zoom: 17 });
+					 status.textContent = 'Mapa centrado en ' + lat + ', ' + lng + '.';
+					 return;
+				}
+				if (/^[+\-\d\s.,;]+$/.test(query)) {
+					 status.textContent = 'Ingresa latitud y longitud en decimal, por ejemplo 22.5, -100.5.';
+					 return;
+				}
+
+				if (!geocoder) { status.textContent = 'Usa latitud y longitud. La búsqueda por domicilio requiere Google Maps.'; return; }
+                status.textContent = 'Buscando domicilio…';
+				geocoder.geocode({ address: query, region: 'mx' }, (results, code) => {
+					 if (revision !== searchRevision) return;
+					 const result = results?.[0];
+					 if (code === 'OK' && result) {
+							map.fitBounds(result.geometry.viewport);
+							status.textContent = result.formatted_address;
+					 } else if (code === 'ZERO_RESULTS') {
+							status.textContent = 'Sin coincidencias. Prueba con calle, municipio y estado.';
+					 } else {
+							status.textContent = 'La búsqueda por domicilio no está disponible. Puedes usar coordenadas.';
+					 }
+				});
+		 });
+	}
+
+	function updateMapViewUrl() {
+		 const center = map.getCenter();
+		 const zoom = map.getZoom();
+		 if (!center || !Number.isFinite(zoom)) return;
+
+		 const url = new URL(window.location.href);
+		 url.searchParams.delete('center');
+		 url.searchParams.set('lat', center.lat().toFixed(7));
+		 url.searchParams.set('lng', center.lng().toFixed(7));
+		 url.searchParams.set('zoom', String(zoom));
+		 if (url.href === window.location.href) return;
+		 history.replaceState(history.state, '', url);
+		 if (window.parent !== window) {
+				window.parent.postMessage({
+					 type: 'px-loteador:view',
+					 lat: url.searchParams.get('lat'),
+					 lng: url.searchParams.get('lng'),
+					 zoom: url.searchParams.get('zoom')
+				}, location.origin);
+		 }
+	}
+
+	function claimMapContextMenu(event) {
+		 const nativeEvent = event.domEvent;
+		 if (!(nativeEvent instanceof MouseEvent) || nativeEvent.type !== 'contextmenu' || nativeEvent.button !== 2) {
+				return false;
+		 }
+
+		 const mapElement = map.getDiv();
+		 const targetUnderPointer = document.elementFromPoint(nativeEvent.clientX, nativeEvent.clientY);
+		 if (!mapElement.contains(nativeEvent.target) || !mapElement.contains(targetUnderPointer)
+				|| handledMapContextMenus.has(nativeEvent)) {
+				return false;
+		 }
+
+		 handledMapContextMenus.add(nativeEvent);
+		 nativeEvent.preventDefault();
+		 event.stop();
+		 return true;
+	}
+
+	function toggleDrawing(event) {
+		 if (!event.latLng || !claimMapContextMenu(event) || networkLinkDraft) return;
+		 if (drawingOrigin) finishDrawingDraft();
+		 else beginDrawing(event.latLng);
+	}
+
+	function beginDrawing(point, record = true) {
+				clearSelection();
+				drawingOrigin = new maps.Marker({
+					 map,
+					 position: point,
+					 clickable: false,
+					 zIndex: maps.Marker.MAX_ZINDEX + 2
+				});
+				setMarkerStyle(drawingOrigin, markerPreference.markerStyle, markerPreference.markerColors);
+				map.setOptions({ draggableCursor: 'crosshair' });
+				addToSelection(drawingOrigin);
+				document.getElementById('drawing-controls').hidden = false;
+				if (record) recordDrawingGeometry();
+	}
+
+	function setProjectDrawing(enabled) {
+		 drawingWithButton = enabled;
+		 const button = document.getElementById('project-draw');
+		 button.textContent = enabled ? 'Finalizar trazado' : 'Trazar polígono';
+		 button.setAttribute('aria-pressed', String(enabled));
+		 map.setOptions({ draggableCursor: enabled ? 'crosshair' : null });
+	}
+
+	function toggleProjectDrawing() {
+		 if (!storesRepoLoaded) return;
+		 if (!drawingOrigin) {
+			 setProjectDrawing(!drawingWithButton);
+		 } else if (polygonDraft?.getPath().getLength() >= 3) {
+			 finishDrawingDraft();
+		 } else {
+			 setMapStatus('Marca al menos tres vértices antes de finalizar el polígono.', true);
+		 }
+	}
+
+	function bindDrawingHistory(mapElement) {
+		 mapElement.addEventListener('pointerdown', event => {
+				if (event.button !== 0 || !drawingOrigin) return;
+				drawingPointer = { id: event.pointerId };
+		 }, true);
+
+		 function finishPointerEdit(event) {
+				const pointer = drawingPointer;
+				if (!pointer || event.pointerId !== pointer.id) return;
+				// Google Maps can finish inserting or moving a vertex on pointer release.
+				setTimeout(() => {
+					 if (drawingPointer !== pointer) return;
+					 drawingPointer = null;
+					 recordDrawingGeometry();
+				}, 0);
+		 }
+
+		 document.addEventListener('pointerup', finishPointerEdit, true);
+		 document.addEventListener('pointercancel', finishPointerEdit, true);
+	}
+
+	function recordDrawingGeometry() {
+		 if (!drawingOrigin || drawingPointer) return;
+		 const points = polygonDraft ? polygonDraft.getPath().getArray().slice() : [drawingOrigin.getPosition()];
+		 const previous = drawingHistory.at(-1);
+		 if (previous?.length === points.length && previous.every((point, i) => point.equals(points[i]))) return;
+		 drawingHistory.push(points);
+		 drawingRedo.length = 0;
+	}
+
+	function observeDraftPath(path) {
+		 function geometryChanged() {
+				updateSelectionCoordinates();
+				recordDrawingGeometry();
+		 }
+		 path.addListener('insert_at', geometryChanged);
+		 path.addListener('set_at', geometryChanged);
+		 path.addListener('remove_at', geometryChanged);
+	}
+
+	function undoDrawingChange() {
+		 if (drawingPointer || !drawingHistory.length) return;
+		 drawingRedo.push(drawingHistory.pop());
+		 const points = drawingHistory.at(-1);
+		 if (points) restoreDrawingGeometry(points);
+		 else clearDrawingDraft(false, { keepRedo: true });
+	}
+
+	function redoDrawingChange() {
+		 if (drawingPointer || !drawingRedo.length) return;
+		 const points = drawingRedo.pop();
+		 drawingHistory.push(points);
+		 restoreDrawingGeometry(points);
+	}
+
+	function restoreDrawingGeometry(points) {
+		 if (!drawingOrigin) {
+				beginDrawing(points[0], false);
+				if (points.length > 1) showDraftPolygon(points.slice());
+		 } else if (points.length === 1 && polygonDraft) {
+				showDraftMarker(points[0]);
+		 } else if (polygonDraft) {
+				polygonDraft.setPath(points.slice());
+				observeDraftPath(polygonDraft.getPath());
+				updateSelectionCoordinates();
+		 } else {
+				showDraftPolygon(points.slice());
+		 }
+	}
+
+	function finishDrawingDraft({ fromPanel = false, allowPartial = fromPanel } = {}) {
+		 if (!drawingOrigin) return false;
+		 if (!allowPartial && polygonDraft && polygonDraft.getPath().getLength() < 3) return false;
+
+		 const isPolygon = !!polygonDraft;
+		 const [data] = getAllCoordinates([polygonDraft || drawingOrigin]);
+		 const store = getDrawingStore(isPolygon ? 'polygon' : 'marker');
+		 clearDrawingDraft(fromPanel);
+		 if (!store.visible) {
+				store.visible = true;
+				refreshStoreVisibility();
+		 }
+		 const shape = isPolygon ? initLayer(data, store.layer) : initMarker(data, store.layer);
+		 selectShape.call(shape, undefined, fromPanel);
+		 renderLayersList();
+		 return true;
+	}
+
+	function bindDrawingPanelFocus() {
+		 const panel = document.getElementById('polygon-panel');
+		 let pointerId;
+		 let pendingOrigin;
+
+		 panel.addEventListener('pointerdown', event => {
+				pointerId = event.pointerId;
+		 }, true);
+		 panel.addEventListener('focusin', event => {
+				if (event.target.closest('[data-lot-view-control]')) return;
+				if (pointerId === undefined) finishDrawingOnPanelFocus();
+				else pendingOrigin = drawingOrigin;
+		 });
+
+		 function finishAfterPointer(event) {
+				if (event.pointerId !== pointerId) return;
+				pointerId = undefined;
+				const origin = pendingOrigin;
+				pendingOrigin = null;
+				if (origin) {
+					 // Let the pressed control receive its click before the card content changes.
+					 setTimeout(() => {
+							if (drawingOrigin === origin) finishDrawingOnPanelFocus();
+					 }, 0);
+				}
+		 }
+
+		 document.addEventListener('pointerup', finishAfterPointer, true);
+		 document.addEventListener('pointercancel', finishAfterPointer, true);
+	}
+
+	function finishDrawingOnPanelFocus() {
+		 if (!drawingOrigin) return;
+
+		 const label = document.getElementById('polygon-label-input');
+		 const draftLabel = label.value;
+		 if (finishDrawingDraft({ fromPanel: true })) label.value = draftLabel;
+	}
+
+	function getDrawingStore(type) {
+		 const active = stores[currentStore];
+		 if (active?.type === type) return active;
+
+		 const baseName = type === 'marker' ? 'marcadores' : 'trazado';
+		 let name = baseName;
+		 for (let suffix = 2; stores[name] && stores[name].type !== type; suffix++) {
+				name = baseName + '_' + suffix;
+		 }
+		 if (!stores[name]) {
+				stores[name] = { name, type, layer: [], visible: false, loaded: true };
+				rebuildReclassSelect();
+		 }
+		 return stores[name];
+	}
+
+	function addPolygonVertex(point) {
+		 if (!point) return;
+		 if (polygonDraft) {
+				const path = polygonDraft.getPath();
+				if (path.getAt(0).equals(point)) {
+					 finishDrawingDraft();
+					 return;
+				}
+				if (!path.getArray().some(vertex => vertex.equals(point))) {
+					 path.push(point);
+				}
+				return;
+		 }
+
+		 const origin = drawingOrigin.getPosition();
+		 if (origin.equals(point)) return;
+		 showDraftPolygon([origin, point]);
+		 recordDrawingGeometry();
+	}
+
+	function showDraftPolygon(points) {
+		 drawingOrigin.setMap(null);
+		 polygonDraft = new maps.Polygon({
+				map,
+				paths: points,
+				editable: true,
+				strokeColor: '#36688f',
+				strokeOpacity: 0.8,
+				strokeWeight: 3,
+				fillColor: '#36688f',
+				fillOpacity: 0.35
+		 });
+		 polygonDraft.label = drawingOrigin.labelText;
+		 polygonDraft.addListener('click', event => {
+				event.stop();
+				if (event.vertex === 0) finishDrawingDraft();
+				else if (event.vertex == null && event.edge == null) addPolygonVertex(event.latLng);
+		 });
+		 polygonDraft.addListener('contextmenu', event => {
+				if (event.vertex == null) {
+					 toggleDrawing(event);
+					 return;
+				}
+				if (!claimMapContextMenu(event)) return;
+
+				const path = polygonDraft.getPath();
+				path.removeAt(event.vertex);
+				if (path.getLength() === 1) showDraftMarker(path.getAt(0));
+		 });
+		 observeDraftPath(polygonDraft.getPath());
+		 clearSelection();
+		 addToSelection(polygonDraft);
+	}
+
+	function showDraftMarker(point) {
+		 drawingOrigin.setPosition(point);
+		 drawingOrigin.labelText = polygonDraft.label;
+		 drawingOrigin.setLabel(buildMarkerLabel(polygonDraft.label));
+		 drawingOrigin.setMap(map);
+		 polygonDraft.setMap(null);
+		 polygonDraft = null;
+		 clearSelection();
+		 addToSelection(drawingOrigin);
+	}
+
+	function clearDrawingDraft(keepPanel = false, { keepRedo = false } = {}) {
+		 if (!keepRedo) drawingRedo.length = 0;
+		 if (drawingWithButton) setProjectDrawing(false);
+		 if (!drawingOrigin) return;
+		 document.getElementById('drawing-controls').hidden = true;
+		 drawingPointer = null;
+		 drawingHistory.length = 0;
+		 drawingOrigin.setMap(null);
+		 drawingOrigin = null;
+		 if (polygonDraft) {
+				polygonDraft.setMap(null);
+				polygonDraft = null;
+		 }
+		 map.setOptions({ draggableCursor: null });
+		 clearSelection(keepPanel);
+	}
+
+	document.addEventListener('keydown', event => {
+		 const key = event.key.toLowerCase();
+		 const undo = key === 'z' && !event.shiftKey;
+		 const redo = (key === 'y' && !event.shiftKey) || (key === 'z' && event.shiftKey);
+		 if (featureEnabled('drawing-shortcuts') && (undo || redo) && (event.ctrlKey || event.metaKey) && !event.altKey
+				&& !event.target.closest?.('input, textarea, select, [contenteditable]')) {
+				const draft = undo ? drawingOrigin : drawingRedo.length;
+				const move = polygonMoves.get(last_selection);
+				if (draft || (!drawingOrigin && move?.[undo ? 'undo' : 'redo'].length)) {
+					 event.preventDefault();
+					 event.stopPropagation();
+					 if (draft) {
+							if (undo) undoDrawingChange();
+							else redoDrawingChange();
+					 } else {
+							replayPolygonMove(last_selection, move, undo);
+					 }
+					 return;
+				}
+		 }
+		 if (event.key !== 'Escape') return;
+		 if (drawingOrigin || drawingWithButton || drawingRedo.length) {
+				event.preventDefault();
+				clearDrawingDraft();
+		 } else if (networkLinkDraft) {
+				event.preventDefault();
+				cancelNetworkLink();
+		 }
+	}, true);
+
+	function getCoordinates(polygon) {
+		 if (!(polygon instanceof maps.Polygon)) return [];
+		 const vertices = polygon.getPath();
+		 let coordinates = [];
+		 for (let i = 0; i < vertices.getLength(); i++) {
+				const xy = vertices.getAt(i);
+				coordinates.push({ lat: xy.lat(), lng: xy.lng() });
+		 }
+		 return coordinates;
+	}
+
+	function polygonPositions(polygon) {
+		 return polygon.getPaths().getArray().map(path => path.getArray().slice());
+	}
+
+	function replayPolygonMove(polygon, history, undo) {
+		 const from = undo ? history.undo : history.redo;
+		 const to = undo ? history.redo : history.undo;
+		 const positions = from.pop();
+		 to.push(polygonPositions(polygon));
+		 history.replaying = true;
+		 try {
+				polygon.getPaths().forEach((path, i) => {
+					 positions[i].forEach((point, j) => path.setAt(j, point));
+				});
+		 } finally {
+				history.replaying = false;
+		 }
+		 coordinatesChanged(polygon);
+		 updatePolygonLabelMarker(polygon);
+	}
+
+	function initLayer(el, layer) {
+		 let coordinates;
+		 let label = null;
+		 if (el && el.constructor === {}.constructor) {
+				coordinates = el.coord || el.coordinates || [];
+				label = el.label || null;
+		 } else {
+				coordinates = el;
+		 }
+		 const region = new maps.Polygon({
+				paths: coordinates,
+				strokeOpacity: 0.8,
+				strokeWeight: 3,
+				fillOpacity: 0.35
+		 });
+		 Object.defineProperty(region, 'id', { value: el.id || layer.length + 1 });
+		 if (el.attended) {
+				region.attended = true;
+				const fillColor = normalizePolygonColor(el.pendingStyle?.fillColor);
+				const strokeColor = normalizePolygonColor(el.pendingStyle?.strokeColor);
+				if (fillColor || strokeColor) region.pendingStyle = { fillColor, strokeColor };
+		 }
+		 region.customFillColor = normalizePolygonColor(el.fillColor);
+		 region.customStrokeColor = normalizePolygonColor(el.strokeColor);
+		 layer.push(region);
+		 region.setOptions(getPolygonColors(region));
+		 region.setMap(map);
+
+		 region.addListener('click', selectShape);
+
+		 maps.event.addListener(region, "contextmenu", function (event) {
+				if (drawingOrigin || last_selection !== this) {
+					 toggleDrawing(event);
+					 return;
+				}
+				if (!claimMapContextMenu(event) || networkLinkDraft) return;
+				if (event.vertex != null) {
+					 const path = this.getPath();
+					 if (path.getLength() > 2) path.removeAt(event.vertex);
+					 return;
+				}
+				if (event.edge != null || !confirm('¿Deseas borrar este elemento?')) return;
+				removeShape(this);
+		 });
+
+		 maps.event.addListener(region, "dblclick", function () {
+				if (drawingOrigin) return;
+				const editable = !this.getEditable();
+				this.setOptions({ editable, draggable: editable });
+		 });
+
+		 region.addListener('mouseover', () => {
+				region.setOptions({ ...getPolygonColors(region), strokeWeight: selectedItems.includes(region) ? 5 : 4 });
+		 });
+
+		 region.addListener('mouseout', () => {
+				region.setOptions({ ...getPolygonColors(region), strokeWeight: selectedItems.includes(region) ? 5 : 3 });
+		 });
+
+		 function updateRegionCoordinates() {
+				coordinatesChanged(region);
+				updatePolygonLabelMarker(region);
+		 }
+
+		 const moveHistory = { undo: [], redo: [], start: null, replaying: false };
+		 if (featureEnabled('drawing-shortcuts')) {
+				region.addListener('dragstart', () => {
+					 moveHistory.start = polygonPositions(region);
+				});
+		 }
+		 region.addListener('dragend', () => {
+				const start = moveHistory.start;
+				moveHistory.start = null;
+				if (start) {
+					 const end = polygonPositions(region);
+					 if (start.some((path, i) => path.some((point, j) => !point.equals(end[i][j])))) {
+							moveHistory.undo.push(start);
+							moveHistory.redo.length = 0;
+							polygonMoves.set(region, moveHistory);
+					 }
+				}
+				updateRegionCoordinates();
+		 });
+
+		 function invalidateMoveHistory() {
+				if (moveHistory.start) return;
+				moveHistory.undo.length = 0;
+				moveHistory.redo.length = 0;
+		 }
+
+		 let path = region.getPath();
+		 maps.event.addListener(path, 'set_at', function () {
+				if (moveHistory.replaying) return;
+				invalidateMoveHistory();
+				let current_index = layer.findIndex(el => el === region);
+				let current_coordinates = getCoordinates(region);
+				let preceding_shape = layer[current_index - 1];
+				if (preceding_shape) {
+					 let preceding_coordinates = getCoordinates(preceding_shape);
+					 if (preceding_coordinates[current_coordinates.length - 1]?.lat === current_coordinates[0]?.lat && preceding_coordinates[current_coordinates.length - 1]?.lng === current_coordinates[0]?.lng) {
+							preceding_coordinates[current_coordinates.length - 2] = current_coordinates[1];
+							preceding_shape.setPath(preceding_coordinates);
+					 }
+					 if (preceding_coordinates[current_coordinates.length - 2]?.lat === current_coordinates[1]?.lat && preceding_coordinates[current_coordinates.length - 2]?.lng === current_coordinates[1]?.lng) {
+							preceding_coordinates[current_coordinates.length - 1] = current_coordinates[0];
+							preceding_shape.setPath(preceding_coordinates);
+					 }
+				}
+				let following_shape = layer[current_index + 1];
+				if (following_shape) {
+					 let following_coordinates = getCoordinates(following_shape);
+					 if (following_coordinates[0]?.lat === current_coordinates[current_coordinates.length - 1]?.lat && following_coordinates[0]?.lng === current_coordinates[current_coordinates.length - 1]?.lng) {
+							following_coordinates[1] = current_coordinates[current_coordinates.length - 2];
+							following_shape.setPath(following_coordinates);
+					 }
+					 if (following_coordinates[1]?.lat === current_coordinates[current_coordinates.length - 2]?.lat && following_coordinates[1].lng === current_coordinates[current_coordinates.length - 2].lng) {
+							following_coordinates[0] = current_coordinates[current_coordinates.length - 1];
+							following_shape.setPath(following_coordinates);
+					 }
+				}
+				updateRegionCoordinates();
+		 });
+
+		 path.addListener('insert_at', () => {
+				invalidateMoveHistory();
+				updateRegionCoordinates();
+		 });
+		 path.addListener('remove_at', () => {
+				invalidateMoveHistory();
+				updateRegionCoordinates();
+		 });
+
+		 if (label) {
+				region.label = label;
+				updatePolygonLabelMarker(region);
+		 }
+
+		 return region;
+	}
+
+	function initMarker(el, layer) {
+		 let position;
+		 let label = null;
+		 if (el && el.constructor === {}.constructor) {
+				position = el.point || el.position || el.coord || { lat: el.lat, lng: el.lng };
+				label = el.label || null;
+		 } else {
+				position = el;
+		 }
+		 const marker = new maps.Marker({
+				position: position,
+				map: map,
+				draggable: true
+		 });
+		 setMarkerStyle(marker, el.markerStyle ?? (el.attended ? 'green' : 'default'), el.markerColors);
+		 if (el.deviceDetails && typeof el.deviceDetails === 'object') marker.deviceDetails = el.deviceDetails;
+		 if (el.attended) marker.attended = true;
+		 if (el.address) marker.address = el.address;
+		 if (label) {
+				marker.labelText = label;
+				marker.setLabel(buildMarkerLabel(label));
+		 }
+
+		 marker.addListener('click', selectShape);
+		 marker.addListener('contextmenu', function (event) {
+				if (drawingOrigin) {
+					 toggleDrawing(event);
+					 return;
+				}
+				if (!claimMapContextMenu(event) || networkLinkDraft) return;
+				if (!confirm('¿Deseas borrar este elemento?')) return;
+				removeShape(this);
+		 });
+		 marker.addListener('dragend', function () {
+				coordinatesChanged(this);
+				reverseGeocodeMarker(this);
+		 });
+
+		 reverseGeocodeMarker(marker);
+
+		 layer.push(marker);
+		 registerNetworkMarker(marker, el);
+		 marker.addListener('position_changed', () => {
+				if (marker.networkId) refreshNetworkLinks(marker.networkId);
+		 });
+		 return marker;
+	}
+
+	function coordinatesChanged(shape) {
+		 if (shape === last_selection) updateSelectionCoordinates();
+	}
+
+	function reverseGeocodeMarker(marker) {
+		 if (!geocoder || !(marker instanceof maps.Marker)) return;
+		 const pos = marker.getPosition();
+		 if (!pos) return;
+		 geocoder.geocode({ location: pos }, (results, status) => {
+				if (status === 'OK' && results && results[0]) {
+					 marker.address = results[0].formatted_address;
+					 console.log('Dirección geocodificada:', marker.address);
+					 if (marker === last_selection) {
+							const addr = document.getElementById('marker-address');
+							if (addr) addr.innerText = marker.address;
+							updateSelectionPanelListing();
+					 }
+				} else {
+					 console.warn('Geocoder falló:', status);
+				}
+		 });
+	}
+
+	function updatePolygonLabelMarker(poly) {
+		 if (!map || !poly) return;
+		 if (!(poly instanceof maps.Polygon)) return;
+
+		 // Limpiar label anterior
+		 if (poly.labelMarker) {
+				poly.labelMarker.setMap(null);
+				poly.labelMarker = null;
+		 }
+		 if (!poly.label) return;
+
+		 const storeName = getShapeStoreName(poly);
+		 const store = storeName ? stores[storeName] : null;
+		 if (!store || !store.visible) {
+				// No crear marker si la capa no está visible
+				return;
+		 }
+
+		 const interactive = featureEnabled('polygon-label-zoom');
+		 const label = document.createElement(interactive ? 'button' : 'span');
+		 label.className = 'lot-label';
+		 label.textContent = poly.label;
+		 if (interactive) {
+				label.type = 'button';
+				label.title = 'Acercar a ' + poly.label;
+				label.setAttribute('aria-label', label.title);
+				label.addEventListener('click', () => {
+					 if (networkLinkDraft) return;
+					 if (drawingOrigin) {
+							addPolygonVertex(getCenter(poly));
+							return;
+					 }
+					 selectShape.call(poly, undefined, true);
+					 zoomToPolygon(poly);
+				});
+				maps.OverlayView.preventMapHitsFrom(label);
+		 }
+
+		 const overlay = new maps.OverlayView();
+		 overlay.onAdd = () => {
+				const panes = overlay.getPanes();
+				(interactive ? panes.overlayMouseTarget : panes.overlayLayer).append(label);
+		 };
+		 overlay.draw = () => {
+				const point = overlay.getProjection().fromLatLngToDivPixel(getCenter(poly));
+				if (!point) return;
+				label.style.left = point.x + 'px';
+				label.style.top = point.y + 'px';
+		 };
+		 overlay.onRemove = () => label.remove();
+		 poly.labelMarker = overlay;
+		 overlay.setMap(map);
+	}
+
+	function buildMarkerLabel(text) {
+		 if (!text) return null;
+		 return {
+				text: String(text),
+				color: "#ffffff",
+				fontSize: "12px",
+				fontWeight: "bold"
+		 };
+	}
+
+	function normalizePolygonColor(value) {
+		 return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : undefined;
+	}
+
+	function getPolygonColors(shape) {
+		 if (shape.customFillColor || shape.customStrokeColor) {
+				const fillColor = shape.customFillColor || '#36688f';
+				return { fillColor, strokeColor: shape.customStrokeColor || fillColor };
+		 }
+		 if (shape.attended) return { fillColor: '#00aa00', strokeColor: '#008800' };
+		 const color = stores.demarcaciones?.layer.includes(shape) ? '#ffff00' : '#36688f';
+		 return { fillColor: color, strokeColor: color };
+	}
+
+	function getMarkerImage(style, colors = defaultMarkerColors) {
+		 const option = markerStyles[style];
+		 if (option.image) return option.image;
+		 if (option.file) return 'https://maps.google.com/mapfiles/ms/icons/' + option.file;
+
+		 const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="40" viewBox="0 0 32 40">
+				<path d="M16 38C13 32 2 24 2 16a14 14 0 0 1 28 0c0 8-11 16-14 22Z" fill="${colors.fillColor}" stroke="${colors.strokeColor}" stroke-width="2"/>
+				<path d="${option.glyph}" fill="none" stroke="${colors.strokeColor}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+		 </svg>`;
+		 return 'data:image/svg+xml,' + encodeURIComponent(svg);
+	}
+
+	function setMarkerStyle(marker, style, colors) {
+		 marker.markerStyle = Object.hasOwn(markerStyles, style) ? style : 'default';
+		 marker.markerColors = colors ? {
+				fillColor: normalizePolygonColor(colors.fillColor) || defaultMarkerColors.fillColor,
+				strokeColor: normalizePolygonColor(colors.strokeColor) || defaultMarkerColors.strokeColor
+		 } : undefined;
+		 marker.setIcon(marker.markerStyle === 'default' ? null : getMarkerImage(marker.markerStyle, marker.markerColors));
+	}
+
+	function loadMarkerPreference() {
+		 try {
+				const saved = JSON.parse(localStorage.getItem(markerPreferenceKey));
+				if (saved && Object.hasOwn(markerStyles, saved.markerStyle)) markerPreference = saved;
+		 } catch (error) {
+				console.warn('No se pudo leer el tipo de marcador anterior.', error);
+		 }
+	}
+
+	function rememberMarkerStyle(marker) {
+		 markerPreference = { markerStyle: marker.markerStyle, markerColors: marker.markerColors };
+		 try {
+				localStorage.setItem(markerPreferenceKey, JSON.stringify(markerPreference));
+		 } catch (error) {
+				console.warn('No se pudo guardar la preferencia de marcador.', error);
+		 }
+	}
+
+	function renderMarkerStyleChoices() {
+		 const list = document.getElementById('marker-style-options');
+		 for (const [style, option] of Object.entries(markerStyles)) {
+				const button = document.createElement('button');
+				button.type = 'button';
+				button.className = 'list-group-item list-group-item-action d-flex align-items-center gap-2 py-1 px-2';
+				button.dataset.markerStyle = style;
+				const image = document.createElement('img');
+				image.className = 'marker-style-preview';
+				image.alt = '';
+				image.src = getMarkerImage(style);
+				button.append(image, option.name);
+				button.addEventListener('click', () => {
+					 applySelectionStyle(style);
+					 const picker = document.getElementById('marker-style');
+					 picker.open = false;
+					 picker.querySelector('summary').focus();
+				});
+				list.appendChild(button);
+		 }
+	}
+
+	function applySelectionStyle(requestedStyle) {
+		 const shape = last_selection;
+		 const fillColor = document.getElementById('polygon-fill-color').value;
+		 const strokeColor = document.getElementById('polygon-stroke-color').value;
+		 if (shape instanceof maps.Polygon) {
+				const current = getPolygonColors(shape);
+				if (fillColor === current.fillColor && strokeColor === current.strokeColor) return;
+
+				selectionStyleBeforeChange ??= {
+					 shape,
+					 fillColor: shape.customFillColor,
+					 strokeColor: shape.customStrokeColor
+				};
+				shape.customFillColor = fillColor;
+				shape.customStrokeColor = strokeColor;
+				shape.setOptions(getPolygonColors(shape));
+		 } else if (shape instanceof maps.Marker) {
+				const previousStyle = shape.markerStyle || 'default';
+				const style = requestedStyle || previousStyle;
+				if (requestedStyle ? style === previousStyle : !markerStyles[style].glyph) return;
+				const colors = requestedStyle ? shape.markerColors : { fillColor, strokeColor };
+
+				selectionStyleBeforeChange ??= { shape, markerStyle: previousStyle, markerColors: shape.markerColors };
+				setMarkerStyle(shape, style, colors);
+				rememberMarkerStyle(shape);
+				updateSelectionStyleControls(shape);
+		 }
+		 document.getElementById('cancel-selection-style').disabled = !selectionStyleBeforeChange;
+	}
+
+	function cancelSelectionStyle() {
+		 if (!selectionStyleBeforeChange || selectionStyleBeforeChange.shape !== last_selection) return;
+		 const { shape, fillColor, strokeColor, markerStyle, markerColors } = selectionStyleBeforeChange;
+		 if (shape instanceof maps.Polygon) {
+				shape.customFillColor = fillColor;
+				shape.customStrokeColor = strokeColor;
+				shape.setOptions(getPolygonColors(shape));
+		 } else {
+				setMarkerStyle(shape, markerStyle, markerColors);
+				rememberMarkerStyle(shape);
+		 }
+		 resetSelectionStyleChanges();
+		 updateSelectionStyleControls(shape);
+	}
+
+	function resetSelectionStyleChanges() {
+		 selectionStyleBeforeChange = null;
+		 document.getElementById('cancel-selection-style').disabled = true;
+	}
+
+	function updateSelectionStyleControls(shape) {
+		 const fillInput = document.getElementById('polygon-fill-color');
+		 const strokeInput = document.getElementById('polygon-stroke-color');
+		 const polygon = shape instanceof maps.Polygon;
+		 const style = shape.markerStyle || 'default';
+		 const option = markerStyles[style];
+		 const markerColors = shape.markerColors || defaultMarkerColors;
+		 const colors = polygon ? getPolygonColors(shape) : markerColors;
+		 fillInput.disabled = strokeInput.disabled = !polygon && !option.glyph;
+		 fillInput.value = colors.fillColor;
+		 strokeInput.value = colors.strokeColor;
+		 document.getElementById('marker-style-group').hidden = polygon;
+		 document.getElementById('marker-device-fields').hidden = polygon || !option.device;
+		 updateNetworkLinkControls();
+		 if (polygon) return;
+
+		 document.getElementById('marker-style-image').src = getMarkerImage(style, markerColors);
+		 document.getElementById('marker-style-name').textContent = option.name;
+		 for (const button of document.querySelectorAll('#marker-style-options [data-marker-style]')) {
+				const value = button.dataset.markerStyle;
+				button.classList.toggle('active', value === style);
+				button.setAttribute('aria-pressed', String(value === style));
+				if (markerStyles[value].glyph) button.querySelector('img').src = getMarkerImage(value, markerColors);
+		 }
+		 const fields = document.querySelectorAll('#marker-device-fields [data-device-field]');
+		 for (const field of fields) field.value = shape.deviceDetails?.[field.dataset.deviceField] ?? '';
+	}
+
+	function updateMarkerDeviceDetails() {
+		 const shape = last_selection;
+		 if (!(shape instanceof maps.Marker) || !markerStyles[shape.markerStyle]?.device) return;
+
+		 const details = {};
+		 for (const field of document.querySelectorAll('#marker-device-fields [data-device-field]')) {
+				const value = field.value.trim();
+				if (value) details[field.dataset.deviceField] = value;
+		 }
+		 shape.deviceDetails = Object.keys(details).length ? details : undefined;
+	}
+
+	function registerNetworkMarker(marker, data) {
+		 if (typeof data.networkId !== 'string' || !data.networkId) return;
+		 marker.networkId = data.networkId;
+		 networkMarkers.set(marker.networkId, marker);
+		 if (Array.isArray(data.networkLinks)) {
+				for (const link of data.networkLinks) {
+					 if (!link || typeof link.to !== 'string' || !link.to || link.to === marker.networkId) continue;
+					 networkLinks.push({
+							from: marker.networkId,
+							to: link.to,
+							fromPort: typeof link.fromPort === 'string' ? link.fromPort : '',
+							toPort: typeof link.toPort === 'string' ? link.toPort : ''
+					 });
+				}
+		 }
+		 refreshNetworkLinks(marker.networkId);
+	}
+
+	function ensureNetworkId(marker) {
+		 if (!marker.networkId) {
+				const bytes = crypto.getRandomValues(new Uint8Array(16));
+				marker.networkId = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+				networkMarkers.set(marker.networkId, marker);
+		 }
+		 return marker.networkId;
+	}
+
+	function refreshNetworkLinks(markerId) {
+		 for (const link of networkLinks) {
+				if (markerId && link.from !== markerId && link.to !== markerId) continue;
+				const from = networkMarkers.get(link.from);
+				const to = networkMarkers.get(link.to);
+				if (from?.getMap() !== map || to?.getMap() !== map) {
+					 link.line?.setMap(null);
+					 continue;
+				}
+				if (!link.line) {
+					 link.line = new maps.Polyline({
+							strokeColor: '#50d5ff',
+							strokeOpacity: 1,
+							strokeWeight: 4,
+							zIndex: 100
+					 });
+					 link.line.addListener('click', event => {
+							event.stop();
+							if (drawingOrigin) addPolygonVertex(event.latLng);
+							else if (!networkLinkDraft) editNetworkLink(link);
+					 });
+					 link.line.addListener('contextmenu', toggleDrawing);
+				}
+				link.line.setPath([from.getPosition(), to.getPosition()]);
+				link.line.setMap(map);
+		 }
+	}
+
+	function removeMarkerNetworkLinks(marker) {
+		 if (!marker.networkId) return;
+		 if (networkLinkDraft?.from === marker || networkLinkDraft?.to === marker) cancelNetworkLink();
+		 for (let index = networkLinks.length - 1; index >= 0; index--) {
+				const link = networkLinks[index];
+				if (link.from === marker.networkId || link.to === marker.networkId) {
+					 link.line?.setMap(null);
+					 networkLinks.splice(index, 1);
+				}
+		 }
+		 networkMarkers.delete(marker.networkId);
+		 updateNetworkLinkControls();
+	}
+
+	function canConnectDevice(shape) {
+		 return shape instanceof maps.Marker && shape !== drawingOrigin
+				&& (markerStyles[shape.markerStyle]?.device || !!shape.networkId);
+	}
+
+	function getDeviceName(marker) {
+		 return marker.labelText || marker.deviceDetails?.host || markerStyles[marker.markerStyle]?.name || 'Dispositivo';
+	}
+
+	function updateNetworkLinkControls() {
+		 const section = document.getElementById('network-links-panel');
+		 const current = last_selection;
+		 section.hidden = !canConnectDevice(current) || !!drawingOrigin;
+		 if (section.hidden) return;
+
+		 const draft = networkLinkDraft;
+		 document.getElementById('network-link-start').hidden = !!draft;
+		 document.getElementById('network-link-editor').hidden = !draft;
+		 document.getElementById('network-link-ports').hidden = !draft?.to;
+		 document.getElementById('network-link-remove').hidden = !draft?.link;
+		 document.getElementById('network-link-hint').hidden = !draft || !!draft.to;
+		 if (draft?.to) {
+				document.getElementById('network-port-from-name').textContent = 'Puerto de ' + getDeviceName(draft.from);
+				document.getElementById('network-port-to-name').textContent = 'Puerto de ' + getDeviceName(draft.to);
+		 }
+
+		 const list = document.getElementById('network-link-list');
+		 list.replaceChildren();
+		 if (draft || !current.networkId) return;
+		 for (const link of networkLinks) {
+				const outgoing = link.from === current.networkId;
+				if (!outgoing && link.to !== current.networkId) continue;
+				const other = networkMarkers.get(outgoing ? link.to : link.from);
+				if (!other) continue;
+				const fromPort = outgoing ? link.fromPort : link.toPort;
+				const toPort = outgoing ? link.toPort : link.fromPort;
+				const button = document.createElement('button');
+				button.type = 'button';
+				button.className = 'list-group-item list-group-item-action py-1 px-2';
+				button.textContent = getDeviceName(other) + (fromPort || toPort ? ' (' + (fromPort || '\u2014') + ' \u2194 ' + (toPort || '\u2014') + ')' : '');
+				button.addEventListener('click', () => editNetworkLink(link));
+				list.appendChild(button);
+		 }
+	}
+
+	function startNetworkLink() {
+		 if (drawingOrigin || !canConnectDevice(last_selection)) return;
+		 networkLinkDraft = { from: last_selection };
+		 updateNetworkLinkControls();
+	}
+
+	function chooseNetworkLinkTarget(marker) {
+		 if (!canConnectDevice(marker) || marker === networkLinkDraft.from) return;
+		 networkLinkDraft.to = marker;
+		 document.getElementById('network-port-from').value = '';
+		 document.getElementById('network-port-to').value = '';
+		 updateNetworkLinkControls();
+		 document.getElementById('network-port-from').focus();
+	}
+
+	function editNetworkLink(link) {
+		 const from = networkMarkers.get(link.from);
+		 const to = networkMarkers.get(link.to);
+		 if (!from || !to || drawingOrigin) return;
+		 selectShape.call(from);
+		 networkLinkDraft = { from, to, link };
+		 document.getElementById('network-port-from').value = link.fromPort;
+		 document.getElementById('network-port-to').value = link.toPort;
+		 updateNetworkLinkControls();
+		 document.getElementById('network-port-from').focus();
+	}
+
+	function saveNetworkLink() {
+		 const draft = networkLinkDraft;
+		 if (!draft?.to) return;
+		 const link = draft.link || { from: ensureNetworkId(draft.from), to: ensureNetworkId(draft.to) };
+		 link.fromPort = document.getElementById('network-port-from').value.trim();
+		 link.toPort = document.getElementById('network-port-to').value.trim();
+		 if (!draft.link) networkLinks.push(link);
+		 refreshNetworkLinks(link.from);
+		 cancelNetworkLink();
+	}
+
+	function cancelNetworkLink() {
+		 networkLinkDraft = null;
+		 updateNetworkLinkControls();
+	}
+
+	function deleteNetworkLink() {
+		 const link = networkLinkDraft?.link;
+		 if (!link || !confirm('\u00bfEliminar esta conexi\u00f3n?')) return;
+		 link.line?.setMap(null);
+		 networkLinks.splice(networkLinks.indexOf(link), 1);
+		 cancelNetworkLink();
+	}
+
+	function applyPolygonLabel() {
+		 if (!last_selection) return;
+		 const input = document.getElementById('polygon-label-input');
+		 if (!input) return;
+		 const text = input.value.trim();
+
+		 if (last_selection instanceof maps.Polygon) {
+				if ((last_selection.label || '') === text) return;
+				last_selection.label = text || null;
+				updatePolygonLabelMarker(last_selection);
+		 } else if (last_selection instanceof maps.Marker) {
+				if ((last_selection.labelText || '') === text) return;
+				last_selection.labelText = text || null;
+				last_selection.setLabel(buildMarkerLabel(text));
+		 }
+		 updateSelectionPanelListing();
+	}
+
+	const lotNumber = new Intl.NumberFormat('es-MX', { maximumFractionDigits: 2 });
+
+	function updateLotMeasurements() {
+		 const panel = document.getElementById('lot-measurements');
+		 const path = last_selection instanceof maps.Polygon ? last_selection.getPath() : null;
+		 const vertices = path ? path.getArray().filter((point, i, points) => i === 0 || !point.equals(points[i - 1])) : [];
+		 if (vertices.length > 1 && vertices[0].equals(vertices.at(-1))) vertices.pop();
+		 const hasPolygon = vertices.length >= 3;
+		 const canActOnPolygon = hasPolygon && !drawingOrigin;
+		 document.getElementById('center-selection').hidden = !canActOnPolygon || !featureEnabled('center-polygon');
+		 document.getElementById('duplicate-selection').hidden = !canActOnPolygon || selectedItems.length !== 1 || !featureEnabled('duplicate-polygon');
+		 panel.hidden = !hasPolygon || !featureEnabled('lot-dimensions');
+		 if (lotDiagram.shape !== last_selection) {
+				lotDiagram.shape = last_selection;
+				resetLotDiagramView();
+		 }
+		 if (panel.hidden) return;
+
+		 const spherical = maps.geometry.spherical;
+		 const sides = vertices.map((start, i) => {
+				const end = vertices[(i + 1) % vertices.length];
+				return spherical.computeDistanceBetween(start, end);
+		 });
+		 const distanceLabel = meters => lotNumber.format(meters) + ' m';
+		 document.getElementById('lot-area').textContent = lotNumber.format(spherical.computeArea(vertices)) + ' m²';
+		 document.getElementById('lot-perimeter').textContent = distanceLabel(sides.reduce((total, length) => total + length, 0));
+		 document.getElementById('lot-sides').replaceChildren(...sides.map((length, i) => {
+				const item = document.createElement('li');
+				item.textContent = `V${i + 1} → V${(i + 1) % vertices.length + 1} · ${distanceLabel(length)}`;
+				return item;
+		 }));
+
+		 const origin = vertices[0];
+		 const points = vertices.map(vertex => {
+				const meters = spherical.computeDistanceBetween(origin, vertex);
+				const bearing = spherical.computeHeading(origin, vertex) * Math.PI / 180;
+				return { x: meters * Math.sin(bearing), y: -meters * Math.cos(bearing) };
+		 });
+		 lotDiagram.points = points;
+		 lotDiagram.labels = sides.map(distanceLabel);
+		 renderLotDiagram();
+	}
+
+	const lotDiagram = { shape: null, points: [], labels: [], step: 0, x: 0, y: 0 };
+	const lotZoomLevels = [1, 1.5, 2, 3, 4];
+
+	function resetLotDiagramView() {
+		 lotDiagram.step = 0;
+		 lotDiagram.x = 0;
+		 lotDiagram.y = 0;
+	}
+
+	function renderLotDiagram() {
+		 const canvas = document.getElementById('lot-diagram');
+		 const controls = canvas.nextElementSibling;
+		 const zoomed = lotDiagram.step > 0;
+		 canvas.classList.toggle('lot-diagram-zoomed', zoomed);
+		 controls.querySelector('[data-lot-zoom="-1"]').disabled = !zoomed;
+		 controls.querySelector('[data-lot-zoom="0"]').disabled = !zoomed;
+		 controls.querySelector('[data-lot-zoom="1"]').disabled = lotDiagram.step === lotZoomLevels.length - 1;
+		 drawLotDiagram(lotDiagram.points, lotDiagram.labels);
+	}
+
+	function initLotDiagramZoom() {
+		 if (!featureEnabled('lot-zoom') || !featureEnabled('lot-dimensions')) return;
+		 const canvas = document.getElementById('lot-diagram');
+		 const controls = canvas.nextElementSibling;
+		 controls.hidden = false;
+		 controls.addEventListener('click', event => {
+				const button = event.target.closest('button[data-lot-zoom]');
+				if (!button) return;
+				const step = Number(button.dataset.lotZoom);
+				if (step) {
+					 lotDiagram.step += step;
+					 if (lotDiagram.step === 0) resetLotDiagramView();
+				} else resetLotDiagramView();
+				renderLotDiagram();
+		 });
+
+		 let pointer;
+		 canvas.addEventListener('pointerdown', event => {
+				if (!lotDiagram.step || event.button !== 0 || pointer) return;
+				canvas.setPointerCapture(event.pointerId);
+				pointer = { id: event.pointerId, x: event.clientX, y: event.clientY };
+		 });
+		 canvas.addEventListener('pointermove', event => {
+				if (pointer?.id !== event.pointerId) return;
+				lotDiagram.x += (event.clientX - pointer.x) * canvas.width / (2 * canvas.clientWidth);
+				lotDiagram.y += (event.clientY - pointer.y) * canvas.height / (2 * canvas.clientHeight);
+				pointer.x = event.clientX;
+				pointer.y = event.clientY;
+				renderLotDiagram();
+		 });
+		 canvas.addEventListener('lostpointercapture', () => { pointer = null; });
+	}
+
+	function drawLotDiagram(points, labels) {
+		 const canvas = document.getElementById('lot-diagram');
+		 const context = canvas.getContext('2d');
+		 const width = canvas.width / 2;
+		 const height = canvas.height / 2;
+		 const x = points.map(point => point.x);
+		 const y = points.map(point => point.y);
+		 const minX = Math.min(...x);
+		 const minY = Math.min(...y);
+		 const spanX = Math.max(...x) - minX;
+		 const spanY = Math.max(...y) - minY;
+		 const scale = Math.min((width - 144) / (spanX || 1), (height - 104) / (spanY || 1)) * lotZoomLevels[lotDiagram.step];
+		 const limitX = Math.max(0, (spanX * scale - width) / 2 + 48);
+		 const limitY = Math.max(0, (spanY * scale - height) / 2 + 48);
+		 lotDiagram.x = Math.max(-limitX, Math.min(limitX, lotDiagram.x));
+		 lotDiagram.y = Math.max(-limitY, Math.min(limitY, lotDiagram.y));
+		 const nodes = points.map(point => ({
+				x: width / 2 + lotDiagram.x + (point.x - minX - spanX / 2) * scale,
+				y: height / 2 + lotDiagram.y + (point.y - minY - spanY / 2) * scale
+		 }));
+
+		 context.setTransform(2, 0, 0, 2, 0, 0);
+		 context.clearRect(0, 0, width, height);
+		 context.beginPath();
+		 nodes.forEach((point, i) => {
+				if (i === 0) context.moveTo(point.x, point.y);
+				else context.lineTo(point.x, point.y);
+		 });
+		 context.closePath();
+		 context.fillStyle = '#d0e6ed';
+		 context.strokeStyle = '#18596c';
+		 context.lineWidth = 2;
+		 context.fill();
+		 context.stroke();
+
+		 const winding = nodes.reduce((area, start, i) => {
+				const end = nodes[(i + 1) % nodes.length];
+				return area + start.x * end.y - end.x * start.y;
+		 }, 0) >= 0 ? 1 : -1;
+		 context.font = '600 13px system-ui';
+		 context.textAlign = 'center';
+		 context.textBaseline = 'middle';
+		 const occupied = nodes.map(({x, y}) => ({ x: x - 12, y: y - 12, width: 24, height: 24 }));
+		 nodes.forEach((start, i) => {
+				const end = nodes[(i + 1) % nodes.length];
+				const dx = end.x - start.x;
+				const dy = end.y - start.y;
+				const length = Math.hypot(dx, dy);
+				if (!length) return;
+				const label = labels[i];
+				const boxWidth = context.measureText(label).width + 10;
+				for (const distance of [18, 31, -18]) {
+					 const normalOffset = distance * winding / length;
+					 const x = (start.x + end.x) / 2 + dy * normalOffset;
+					 const y = (start.y + end.y) / 2 - dx * normalOffset;
+					 const box = { x: x - boxWidth / 2, y: y - 9, width: boxWidth, height: 18 };
+					 const overlaps = occupied.some(other => box.x < other.x + other.width && box.x + box.width > other.x &&
+							box.y < other.y + other.height && box.y + box.height > other.y);
+					 if (overlaps || box.x < 2 || box.x + box.width > width - 2 || box.y < 2 || box.y + box.height > height - 2) continue;
+					 occupied.push(box);
+					 context.fillStyle = '#fff';
+					 context.fillRect(box.x, box.y, box.width, box.height);
+					 context.fillStyle = '#183747';
+					 context.fillText(label, x, y);
+					 break;
+				}
+		 });
+
+		 context.font = '600 11px system-ui';
+		 nodes.forEach(({x, y}, i) => {
+				const label = 'V' + (i + 1);
+				const boxWidth = context.measureText(label).width + 6;
+				context.fillStyle = '#18596c';
+				context.fillRect(x - boxWidth / 2, y - 7, boxWidth, 14);
+				context.fillStyle = '#fff';
+				context.fillText(label, x, y);
+		 });
+	}
+
+	function updateSelectionCoordinates() {
+		 const input = document.getElementById('selection-coordinates');
+		 if (!input) return;
+
+		 let point;
+		 if (last_selection instanceof maps.Polygon && last_selection.getPath().getLength()) {
+				point = getCenter(last_selection);
+		 } else if (last_selection instanceof maps.Marker) {
+				point = last_selection.getPosition();
+		 }
+		 input.value = point ? `${point.lat().toFixed(6)},${point.lng().toFixed(6)}` : '';
+		 updateLotMeasurements();
+	}
+
+	function showPolygonPanel(show, keepPanel = false) {
+		 const panel = document.getElementById('polygon-panel');
+		 const input = document.getElementById('polygon-label-input');
+		 const addrLabel = document.getElementById('marker-address');
+		 if (!panel || !input) return;
+
+		 if (selectionStyleBeforeChange && selectionStyleBeforeChange.shape !== last_selection) {
+				resetSelectionStyleChanges();
+		 }
+		 updateSelectionCoordinates();
+		 if (show && selectedItems.length) {
+				const main = last_selection || selectedItems[0];
+				let value = '';
+				let address = '';
+
+				if (main instanceof maps.Polygon) {
+					 value = main.label || '';
+				} else if (main instanceof maps.Marker) {
+					 value = main.labelText || '';
+					 const lbl = main.getLabel && main.getLabel();
+					 if (!value && lbl && lbl.text) value = lbl.text;
+					 address = main.address || '';
+
+				}
+
+				if (!keepPanel) document.getElementById('marker-style').open = false;
+				updateSelectionStyleControls(main);
+				panel.style.display = 'block';
+				document.getElementById('map-workspace').classList.add('selection-open');
+				input.value = value;
+				if (addrLabel) addrLabel.innerText = address;
+				document.getElementById('selection-committed-controls').disabled = !!drawingOrigin;
+				if (!drawingOrigin && !keepPanel) input.focus({ preventScroll: true });
+				updateSelectionPanelListing();
+		 } else {
+				panel.style.display = 'none';
+				document.getElementById('map-workspace').classList.remove('selection-open');
+				input.value = '';
+				if (addrLabel) addrLabel.innerText = '';
+		 }
+	}
+
+
+	function removeShape(shape) {
+		 if (!shape) return;
+		 removeMarkerNetworkLinks(shape);
+		 shape.setMap(null);
+		 if (shape instanceof maps.Polygon && shape.labelMarker) {
+				shape.labelMarker.setMap(null);
+				shape.labelMarker = null;
+		 }
+		 for (const name in stores) {
+				const layer = stores[name].layer;
+				const index = layer.indexOf(shape);
+				if (index !== -1) {
+					 layer.splice(index, 1);
+					 break;
+				}
+		 }
+		 removeFromSelection(shape);
+	}
+
+	function getAllCoordinates(layer = stores.trazado.layer) {
+		 let coordinates = [];
+		 for (const shape of layer) {
+				if (shape instanceof maps.Marker) {
+					 const pos = shape.getPosition();
+					 let payload = { lat: pos.lat(), lng: pos.lng() };
+					 if (shape.labelText) payload.label = shape.labelText;
+					 if (shape.address) payload.address = shape.address;
+					 if (shape.attended) payload.attended = true;
+					 const style = shape.markerStyle || 'default';
+					 if (style !== 'default' || shape.attended) payload.markerStyle = style;
+					 if (shape.markerColors) payload.markerColors = shape.markerColors;
+					 if (shape.deviceDetails) payload.deviceDetails = shape.deviceDetails;
+					 if (shape.networkId) {
+							payload.networkId = shape.networkId;
+							const links = networkLinks.filter(link => link.from === shape.networkId);
+							if (links.length) payload.networkLinks = links.map(({ to, fromPort, toPort }) => ({ to, fromPort, toPort }));
+					 }
+					 coordinates.push(payload);
+				} else if (shape instanceof maps.Polygon) {
+					 const coord = getCoordinates(shape);
+					 const payload = { coord };
+					 if (shape.label) payload.label = shape.label;
+					 if (shape.attended) {
+							payload.attended = true;
+							if (shape.pendingStyle) payload.pendingStyle = shape.pendingStyle;
+					 }
+					 if (shape.customFillColor) payload.fillColor = shape.customFillColor;
+					 if (shape.customStrokeColor) payload.strokeColor = shape.customStrokeColor;
+					 coordinates.push(Object.keys(payload).length > 1 ? payload : coord);
+				}
+		 }
+		 return coordinates;
+	}
+
+	function getShapeStoreName(shape) {
+		 for (const name in stores) {
+				if (stores[name].layer.includes(shape)) return name;
+		 }
+		 return null;
+	}
+
+	function getShapeType(shape) {
+		 const storeName = getShapeStoreName(shape);
+		 if (storeName) return storeName;
+		 if (shape instanceof maps.Marker) return 'marker';
+		 if (shape instanceof maps.Polygon) return 'polígono';
+		 return 'desconocido';
+	}
+
+	function getShapeAddress(shape) {
+		 if (shape instanceof maps.Marker) return shape.address || '';
+		 if (shape instanceof maps.Polygon) return shape.label || '';
+		 return '';
+	}
+
+	function updateHlsSelection() {
+		 selectHls?.(!drawingOrigin && last_selection instanceof maps.Polygon ? last_selection : null);
+	}
+
+	function updateSelectionPanelListing() {
+		 updateHlsSelection();
+		 updateAttendanceButton();
+		 const list = document.getElementById('selection-list');
+		 const countEl = document.getElementById('selection-count');
+		 if (!list || !countEl) return;
+		 list.innerHTML = '';
+		 if (drawingOrigin && last_selection) {
+				countEl.textContent = polygonDraft
+					 ? 'Pol\u00edgono provisional. Escape para cancelar.'
+					 : 'Marcador provisional. Escape para cancelar.';
+				return;
+		 }
+		 if (!selectedItems.length) {
+				countEl.textContent = 'Sin selección';
+				return;
+		 }
+		 countEl.textContent = selectedItems.length === 1
+				? '1 elemento seleccionado'
+				: selectedItems.length + ' elementos seleccionados';
+
+		 selectedItems.forEach((shape, index) => {
+				const li = document.createElement('li');
+				li.className = 'list-group-item py-1 px-2';
+				const type = getShapeType(shape);
+				const address = getShapeAddress(shape);
+				li.textContent = (index + 1) + '. ' + type + (address ? ' - ' + address : '');
+				list.appendChild(li);
+		 });
+	}
+
+	function clearSelection(keepPanel = false) {
+		 networkLinkDraft = null;
+		 for (const shape of selectedItems) {
+				if (shape instanceof maps.Polygon) {
+					 shape.setOptions({ ...getPolygonColors(shape), strokeWeight: 3 });
+
+					 shape.setEditable(false);
+					 shape.setDraggable(false);
+				}
+		 }
+		 selectedItems = [];
+		 last_selection = null;
+		 if (!keepPanel) {
+				showPolygonPanel(false);
+				updateSelectionPanelListing();
+		 }
+	}
+
+	function addToSelection(shape, keepPanel = false) {
+		 if (!shape) return;
+		 if (!selectedItems.includes(shape)) {
+				selectedItems.push(shape);
+				if (shape instanceof maps.Polygon) {
+					 shape.setOptions({ ...getPolygonColors(shape), strokeWeight: 5 });
+				}
+		 }
+		 last_selection = shape;
+		 showPolygonPanel(true, keepPanel);
+		 updateSelectionPanelListing();
+	}
+
+	function removeFromSelection(shape) {
+		 if (!shape) return;
+		 if (!selectedItems.includes(shape)) return;
+		 if (shape instanceof maps.Polygon) {
+				shape.setOptions({ ...getPolygonColors(shape), strokeWeight: 3 });
+
+				shape.setEditable(false);
+				shape.setDraggable(false);
+		 }
+		 selectedItems = selectedItems.filter(s => s !== shape);
+		 if (last_selection === shape) {
+				last_selection = selectedItems[selectedItems.length - 1] || null;
+				showPolygonPanel(!!last_selection);
+		 }
+		 updateSelectionPanelListing();
+	}
+
+	function getAttendanceTargets() {
+		 return selectedItems.length ? selectedItems : (last_selection ? [last_selection] : []);
+	}
+
+	function canMarkAsPending(targets) {
+		 const polygons = targets.filter(shape => shape instanceof maps.Polygon);
+		 return polygons.length > 0 && polygons.every(shape => shape.attended);
+	}
+
+	function updateAttendanceButton() {
+		 const button = document.getElementById('selection-attendance');
+		 const markPending = canMarkAsPending(getAttendanceTargets());
+		 button.disabled = !!drawingOrigin;
+		 button.textContent = markPending ? 'Marcar como pendiente' : 'Marcar como atendida';
+		 button.classList.toggle('btn-success', !markPending);
+		 button.classList.toggle('btn-outline-secondary', markPending);
+	}
+
+	function toggleSelectionAttendance() {
+		 if (drawingOrigin) return;
+		 const targets = getAttendanceTargets();
+		 const markPending = canMarkAsPending(targets);
+		 for (const shape of targets) {
+				if (shape instanceof maps.Polygon) {
+					 if (markPending) {
+							shape.attended = false;
+							shape.customFillColor = shape.pendingStyle?.fillColor;
+							shape.customStrokeColor = shape.pendingStyle?.strokeColor;
+							shape.pendingStyle = undefined;
+					 } else {
+							if (shape.attended) continue;
+							shape.pendingStyle = getPolygonColors(shape);
+							shape.attended = true;
+							shape.customFillColor = undefined;
+							shape.customStrokeColor = undefined;
+					 }
+					 shape.setOptions(getPolygonColors(shape));
+				} else if (!markPending && shape instanceof maps.Marker) {
+					 shape.attended = true;
+					 setMarkerStyle(shape, 'green', shape.markerColors);
+				}
+		 }
+		 if (last_selection) {
+				resetSelectionStyleChanges();
+				updateSelectionStyleControls(last_selection);
+		 }
+		 updateSelectionPanelListing();
+	}
+
+	function reclassifySelection() {
+		 if (drawingOrigin) return;
+		 const targetSelect = document.getElementById('reclass-target');
+		 if (!targetSelect) return;
+		 const targetName = targetSelect.value;
+		 const targetStore = stores[targetName];
+		 if (!targetStore) return;
+		 const toMove = selectedItems.length ? selectedItems.slice() : (last_selection ? [last_selection] : []);
+		 if (!toMove.length) return;
+
+		 toMove.forEach(shape => {
+				const fromName = getShapeStoreName(shape);
+				if (!fromName) return;
+				const fromStore = stores[fromName];
+				if (fromStore === targetStore) return;
+
+				if (shape instanceof maps.Marker && targetStore.type !== 'marker') return;
+				if (shape instanceof maps.Polygon && targetStore.type !== 'polygon') return;
+
+				const idx = fromStore.layer.indexOf(shape);
+				if (idx !== -1) fromStore.layer.splice(idx, 1);
+				targetStore.layer.push(shape);
+				shape.setMap(targetStore.visible ? map : null);
+				if (shape instanceof maps.Polygon) {
+					 // Forzar re-cálculo de label según la visibilidad de la nueva capa
+					 updatePolygonLabelMarker(shape);
+				}
+		 });
+
+		 clearSelection();
+		 updateSelectionPanelListing();
+	}
+
+	function openLayersPanel() {
+		 const panel = document.getElementById('layers-panel');
+		 if (!panel) return;
+		 panel.style.display = 'flex';
+		 document.getElementById('map-workspace').classList.add('layers-open');
+		 renderLayersList();
+	}
+
+	function closeLayersPanel() {
+		 const panel = document.getElementById('layers-panel');
+		 if (!panel) return;
+		 panel.style.display = 'none';
+		 document.getElementById('map-workspace').classList.remove('layers-open');
+	}
+
+	function renderLayersList() {
+		 const container = document.getElementById('layers-list');
+		 const template = document.getElementById('layer-row-template');
+		 if (!container || !template) return;
+
+		 container.replaceChildren();
+		 for (const [name, store] of Object.entries(stores)) {
+				const row = template.content.firstElementChild.cloneNode(true);
+				row.dataset.layerName = name;
+				row.querySelector('.layer-name').textContent = name;
+				const type = store.type === 'marker' ? 'Marcadores' : 'Pol\u00edgonos';
+				row.querySelector('.layer-details').textContent = type + ' \u00b7 ' + store.layer.length.toLocaleString('es-MX');
+
+				row.querySelector('[data-action="edit"]').onclick = () => setCurrentStore(name);
+				row.querySelector('[data-action="visibility"]').onclick = () => toggleStoreVisibility(name);
+				row.querySelector('[data-action="rename"]').onclick = () => renameLayerPrompt(name);
+				row.querySelector('[data-action="delete"]').onclick = () => deleteLayerPrompt(name);
+				container.appendChild(row);
+		 }
+		 updateLayerVisibilityControls();
+	}
+
+	function updateLayerVisibilityControls() {
+		 for (const row of document.querySelectorAll('#layers-list [data-layer-name]')) {
+				const store = stores[row.dataset.layerName];
+				if (!store) continue;
+
+				const button = row.querySelector('[data-action="visibility"]');
+				const action = store.visible ? 'Ocultar' : 'Mostrar';
+				const icon = store.visible ? '#layer-icon-hide' : '#layer-icon-show';
+				button.title = action;
+				button.setAttribute('aria-label', action);
+				button.querySelector('use').setAttribute('href', icon);
+		 }
+	}
+
+	function createLayerFromInputs() {
+		 const nameInput = document.getElementById('new-layer-name');
+		 const typeSelect = document.getElementById('new-layer-type');
+		 if (!nameInput || !typeSelect) return;
+		 const name = nameInput.value.trim();
+		 const type = typeSelect.value === 'marker' ? 'marker' : 'polygon';
+		 if (!name) {
+				alert('Asigna un nombre a la capa');
+				return;
+		 }
+		 if (stores[name]) {
+				alert('Ya existe una capa con ese nombre');
+				return;
+		 }
+		 stores[name] = { name: name, type: type, layer: [], visible: false, loaded: false };
+		 nameInput.value = '';
+		 rebuildReclassSelect();
+		 renderLayersList();
+	}
+
+	function renameLayerPrompt(oldName) {
+		 const store = stores[oldName];
+		 if (!store) return;
+		 const newName = prompt('Nuevo nombre para la capa', oldName);
+		 if (!newName || newName === oldName) return;
+		 if (stores[newName]) {
+				alert('Ya existe una capa con ese nombre');
+				return;
+		 }
+		 delete stores[oldName];
+		 store.name = newName;
+		 stores[newName] = store;
+		 if (currentStore === oldName) {
+				currentStore = newName;
+				const label = document.getElementById('current-store-label');
+				if (label) label.textContent = newName;
+				refreshStoreVisibility();
+		 }
+		 rebuildReclassSelect();
+		 renderLayersList();
+	}
+
+	function deleteLayerPrompt(name) {
+		 const store = stores[name];
+		 if (!store) return;
+		 if (!confirm('¿Eliminar la capa "' + name + '"? Se quitarán sus elementos del mapa.')) return;
+		 if (settings.layerConfirmation && prompt('C\u00f3digo para eliminar la capa:') !== settings.layerConfirmation) return;
+		 if (selectedItems.some(shape => store.layer.includes(shape))) clearSelection();
+		 store.layer.forEach(shape => {
+				removeMarkerNetworkLinks(shape);
+				try {
+					 if (shape instanceof maps.Polygon && shape.labelMarker) {
+							shape.labelMarker.setMap(null);
+							shape.labelMarker = null;
+					 }
+					 shape.setMap(null);
+				} catch (e) { }
+		 });
+		 delete stores[name];
+		 if (currentStore === name) {
+				clearDrawingDraft();
+				currentStore = 'trazado';
+				const label = document.getElementById('current-store-label');
+				if (label) label.textContent = currentStore;
+				if (stores[currentStore]) {
+					 stores[currentStore].visible = true;
+				}
+				refreshStoreVisibility();
+		 }
+		 rebuildReclassSelect();
+		 renderLayersList();
+	}
+
+	function rebuildReclassSelect() {
+		 const menu = document.getElementById('active-store-options');
+		 menu.replaceChildren();
+		 for (const name of Object.keys(stores)) {
+				const item = document.createElement('li');
+				const button = document.createElement('button');
+				button.type = 'button';
+				button.className = 'dropdown-item';
+				button.textContent = name;
+				button.addEventListener('click', () => setCurrentStore(name));
+				item.appendChild(button);
+				menu.appendChild(item);
+		 }
+		 const select = document.getElementById('reclass-target');
+		 if (!select) return;
+		 select.innerHTML = '';
+		 for (const name in stores) {
+				const opt = document.createElement('option');
+				opt.value = name;
+				opt.textContent = name;
+				select.appendChild(opt);
+		 }
+	}
+
+	function unselect(shape) {
+		 clearSelection();
+	}
+
+	function highlight(shape) {
+		 if (shape instanceof maps.Polygon) {
+				shape.setOptions({ fillColor: "#FFFF00", strokeColor: "#FFFF00" });
+		 }
+	}
+
+	function highlightLargeObjects() {
+		 const layer = stores.trazado.layer;
+		 layer
+				.filter(el => el instanceof maps.Polygon && maps.geometry.spherical.computeArea(el.getPath()) > 200)
+				.forEach(el => highlight(el));
+	}
+
+	function selectShape(event, keepPanel = false) {
+		 event?.stop();
+		 if (event && networkLinkDraft && !networkLinkDraft.to) {
+				chooseNetworkLinkTarget(this);
+				return;
+		 }
+		 if (drawingOrigin && event) {
+				addPolygonVertex(event.latLng);
+				return;
+		 }
+
+		 if (event) drawingRedo.length = 0;
+		 const multi = event && event.domEvent && (event.domEvent.ctrlKey || event.domEvent.metaKey || event.domEvent.shiftKey);
+
+		 if (!multi) {
+				if (selectedItems.length === 1 && last_selection === this) return;
+				clearSelection(keepPanel);
+				addToSelection(this, keepPanel);
+				if (this instanceof maps.Polygon) {
+					 this.setOptions({ editable: true, draggable: true });
+				}
+		 } else {
+				if (selectedItems.includes(this)) {
+					 removeFromSelection(this);
+				} else {
+					 addToSelection(this);
+				}
+		 }
+	}
+
+	function getCenter(poly) {
+		 var arr = poly.getPath().getArray(),
+				distX = 0, distY = 0,
+				len = arr.length;
+
+		 arr.forEach(function (element) {
+				distX += element.lat();
+				distY += element.lng();
+		 });
+
+		 return new maps.LatLng(distX / len, distY / len);
+	}
+
+	function duplicateSelectedPolygon() {
+		 const source = last_selection;
+		 if (drawingOrigin || selectedItems.length !== 1 || !(source instanceof maps.Polygon)) return;
+		 const store = stores[getShapeStoreName(source)];
+		 const projection = map.getProjection();
+		 if (!store || !projection) return;
+
+		 const [data] = getAllCoordinates([source]);
+		 const offset = 24 / 2 ** map.getZoom();
+		 const translate = point => {
+				const pixel = projection.fromLatLngToPoint(point);
+				return projection.fromPointToLatLng(new maps.Point(pixel.x + offset, pixel.y + offset)).toJSON();
+		 };
+		 const paths = source.getPaths().getArray().map(path => path.getArray().map(translate));
+		 const label = data.label ? data.label + ' (copia)' : undefined;
+		 const copy = initLayer({ ...data, coord: paths.length > 1 ? paths : paths[0], label }, store.layer);
+		 selectShape.call(copy);
+		 renderLayersList();
+	}
+
+	function download(content, fileName, contentType) {
+		 var a = document.createElement("a");
+		 var file = new Blob([content], { type: contentType });
+		 a.href = URL.createObjectURL(file);
+		 a.download = fileName;
+		 a.click();
+	}
+
+	 document.getElementById('selection-list').insertAdjacentHTML('afterend', `
+		 <button id="center-selection" type="button" class="btn btn-outline-primary btn-sm mb-2 me-1" hidden>Centrar polígono</button>
+		 <button id="duplicate-selection" type="button" class="btn btn-outline-secondary btn-sm mb-2" hidden>Duplicar</button>
+		 <section id="lot-measurements"  class="lot-measurements mb-2" aria-labelledby="lot-measurements-title" hidden>
+		    <h6 id="lot-measurements-title" class="small fw-semibold mb-1">Dimensiones del lote</h6>
+		    <canvas id="lot-diagram" width="672" height="456" aria-hidden="true"></canvas>
+		    <div class="btn-group btn-group-sm mb-2" role="group" aria-label="Zoom del dibujo" data-lot-view-control hidden>
+		       <button type="button" class="btn btn-outline-secondary" data-lot-zoom="-1" aria-label="Alejar dibujo">−</button>
+		       <button type="button" class="btn btn-outline-secondary" data-lot-zoom="0" aria-label="Ajustar dibujo">Ajustar</button>
+		       <button type="button" class="btn btn-outline-secondary" data-lot-zoom="1" aria-label="Acercar dibujo">+</button>
+		    </div>
+		    <dl class="lot-measurement-totals small mb-1">
+		       <div><dt>Superficie</dt><dd id="lot-area" class="mb-0"></dd></div>
+		       <div><dt>Perímetro</dt><dd id="lot-perimeter" class="mb-0"></dd></div>
+		    </dl>
+		    <h6 class="small fw-semibold mb-1">Medidas por lado</h6>
+		    <ul id="lot-sides" class="list-unstyled small mb-1"></ul>
+		    <small class="text-muted">Medidas aproximadas según el trazado.</small>
+		 </section>`);
+	 document.getElementById('center-selection').addEventListener('click', () => {
+		 if (last_selection instanceof maps.Polygon) zoomToPolygon(last_selection);
+	 });
+	 document.getElementById('duplicate-selection').addEventListener('click', duplicateSelectedPolygon);
+	 document.title = settings.label || 'Loteador';
+	 document.getElementById('loteador-title').textContent = document.title;
+	 window.loteadorUI = { applyPolygonLabel, applySelectionStyle, cancelNetworkLink,
+			cancelSelectionStyle, clearDrawingDraft, closeLayersPanel, hasUnsavedChanges,
+			createLayerFromInputs, deleteNetworkLink, downloadMapBackup,
+			exportStores, finishDrawingDraft, openLayersPanel,
+			reclassifySelection, restoreStores, saveNetworkLink,
+			saveStores, setCurrentStore, showSharedMapAccess,
+			startNetworkLink, toggleDemarcaciones, toggleSelection,
+			toggleSelectionAttendance, toggleStreetNames, updateMarkerDeviceDetails };
+	 document.getElementById('polygon-label-input').addEventListener('input', applyPolygonLabel);
+	 initLotDiagramZoom();
+	 initSharedMap();
+	 if (settings.projectMode) {
+		 document.querySelectorAll('[data-community-nav]').forEach(element => { element.hidden = true; });
+		 const button = document.getElementById('project-draw');
+		 button.hidden = false;
+		 button.addEventListener('click', toggleProjectDrawing);
+		 window.gm_authFailure = () => showEditorError(new Error('Google Maps rechazó la clave. Verifica que esté autorizada para este dominio.'));
+	 }
+	 loadMarkerPreference();
+	 rebuildReclassSelect();
+	 renderMarkerStyleChoices();
+	 bindDrawingPanelFocus();
+
+	 if (backend) {
+        const input = document.getElementById('map-search-query');
+        if (input) input.placeholder = 'Latitud, longitud';
+        initMap().catch(showEditorError);
+        return;
+    }
+    const mapsScript = document.createElement('script');
+	 const mapsUrl = new URL('https://maps.googleapis.com/maps/api/js');
+	 mapsUrl.search = new URLSearchParams({ key: settings.mapsKey, v: 'weekly', libraries: 'geometry', callback: 'initLoteadorMap', loading: 'async' });
+	 window.initLoteadorMap = () => { maps = window.google.maps; initMap().catch(showEditorError); };
+	 mapsScript.src = mapsUrl;
+	 mapsScript.addEventListener('error', () => showEditorError(new Error('No se pudo cargar Google Maps.')));
+	 document.head.appendChild(mapsScript);
+}
+
+function showEditorError(error) {
+	 const status = document.getElementById('editor-error');
+	 status.textContent = error.message;
+	 status.hidden = false;
+	 if (window.parent !== window) {
+		 window.parent.postMessage({ type: 'px-loteador:project-error', message: error.message }, location.origin);
+	 }
+}
+
+loadLoteador().catch(showEditorError);

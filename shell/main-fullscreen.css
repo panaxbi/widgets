@@ -1,0 +1,46 @@
+#shell [data-shell-fullscreen] {
+    flex: 0 0 auto;
+    display: inline-grid;
+    place-items: center;
+    min-width: 44px;
+    min-height: 44px;
+    margin-inline-start: .375rem;
+    border: 1px solid currentColor;
+    border-radius: .6rem;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+
+#shell [data-shell-fullscreen]:focus-visible {
+    outline: 3px solid currentColor;
+    outline-offset: 2px;
+}
+
+/* Keep the same live main and scroll container in either presentation mode. */
+#shell > main[data-shell-main-expanded] {
+    box-sizing: border-box !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    margin: 0 !important;
+    overflow: auto !important;
+    background-color: var(--shell-main-background, Canvas);
+}
+
+html[data-shell-main-only],
+html[data-shell-main-only] body {
+    overflow: hidden !important;
+}
+
+[data-shell-main-path] > :not([data-shell-main-path], [data-shell-main-expanded], style, link, script) {
+    display: none !important;
+}
+
+html[data-shell-main-only] #shell > main[data-shell-main-expanded] {
+    position: fixed !important;
+    inset: 0 !important;
+    height: 100dvh !important;
+    z-index: 2147483647 !important;
+}

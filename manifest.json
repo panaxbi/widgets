@@ -2,6 +2,8 @@
   "sources": {
     "px-combobox": "combobox.xhtml",
     "px-daterange": "daterange.xhtml",
-    "google-chart": "google-chart.xhtml"
+    "google-chart": "google-chart.xhtml",
+    "px-place-guide": "place-guide/place-guide.xhtml",
+    "px-loteador": "loteador.xhtml"
   }
 }

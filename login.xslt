@@ -16,6 +16,13 @@ xmlns:login="http://widgets.panaxbi.com/login"
 
 	<xsl:param name="session:debug"/>
 	<xsl:param name="login:script-src" select="'login.js'"/>
+	<xsl:param name="login:card" select="false()"/>
+	<xsl:param name="login:card-logo" select="'./assets/logo.png'"/>
+	<xsl:param name="login:card-logo-alt" select="''"/>
+	<xsl:param name="meta:login-signup-url"/>
+	<xsl:param name="meta:login-reset-url"/>
+	<xsl:param name="meta:login-switch-account-url"/>
+	<xsl:param name="meta:login-help-url"/>
 
 	<xsl:param name="session:user_login"/>
 	<xsl:param name="session:status">unauthorized</xsl:param>
@@ -147,11 +154,175 @@ div.container:has(div.g_id_signin.signup_button) {
 			]]>
 			</style>
 			<script src="{$login:script-src}" fetchpriority="high"/>
-			<xsl:call-template name="login:form"/>
+			<xsl:choose>
+				<xsl:when test="$login:card"><xsl:call-template name="login:card-layout"/></xsl:when>
+				<xsl:otherwise><xsl:call-template name="login:form"/></xsl:otherwise>
+			</xsl:choose>
 		</section>
 	</xsl:template>
 
 	<xsl:template match="*" mode="login:attributes"/>
+
+	<xsl:template name="login:card-layout">
+		<style><![CDATA[
+.login:has(.login-panel) {
+	min-height: 100dvh;
+	height: auto;
+	width: 100%;
+	box-sizing: border-box;
+	padding: clamp(1rem, 5vw, 3rem);
+}
+.login-panel {
+	box-sizing: border-box;
+	width: min(100%, 28rem);
+	min-width: 0;
+	padding: clamp(1.5rem, 5vw, 2.5rem);
+	border: 1px solid #d9e3ec;
+	border-radius: .85rem;
+	background: #fff;
+	color: #24364a;
+	box-shadow: 0 12px 32px rgb(25 56 85 / .12);
+	text-align: center;
+}
+.login-panel .login-panel-logo {
+	display: block;
+	max-width: min(100%, 15rem);
+	max-height: 5rem;
+	object-fit: contain;
+	object-position: center;
+	margin: 0 auto 1.5rem;
+}
+.login-panel h1 {
+	font-size: clamp(1.5rem, 4vw, 2rem);
+	margin: 0;
+}
+.login-panel form.form-signin {
+	max-width: 19rem;
+	min-width: 0;
+	text-align: start;
+	padding: 0;
+	margin: 1.5rem auto 0;
+}
+.login-panel .login-field {
+	display: grid;
+	gap: .375rem;
+}
+.login-panel .login-field input.form-control {
+	width: 100%;
+	margin: 0;
+	border-radius: .375rem;
+}
+.login-panel .login-authorizing > .spinner-border { margin-inline-end: .375em; }
+.login-panel .login-divider {
+	display: flex;
+	align-items: center;
+	gap: .75rem;
+	margin: 1.25rem 0 .875rem;
+	color: #526477;
+}
+.login-panel .login-divider::before,
+.login-panel .login-divider::after {
+	content: "";
+	flex: 1;
+	border-block-start: 1px solid #d9e3ec;
+}
+.login-panel .login-providers { display: grid; justify-items: center; gap: .75rem; }
+.login-panel .login-links { display: grid; justify-items: center; gap: .625rem; margin-top: 1.5rem; }
+.login-panel .login-signup { margin: .5rem 0 0; }
+.login-panel .login-copyright { display: block; margin-top: 1.5rem; color: #526477; }
+		]]></style>
+		<div class="login-panel">
+			<img id="logo" class="login-panel-logo" src="{$login:card-logo}" alt="{$login:card-logo-alt}" xo:use-attribute-sets="login:image-attributes">
+				<xsl:apply-templates mode="login:image-attributes" select="."/>
+			</img>
+			<h1>Iniciar sesión</h1>
+			<xsl:if test="normalize-space($meta:login-signup-url)">
+				<p class="login-signup">¿Primera vez? <a href="{normalize-space($meta:login-signup-url)}">Crear una cuenta</a></p>
+			</xsl:if>
+			<xsl:call-template name="login:card-form"/>
+			<xsl:if test="$session:status!='authorized'">
+				<xsl:call-template name="login:card-providers"/>
+				<xsl:call-template name="login:card-links"/>
+			</xsl:if>
+			<small class="login-copyright">©Panax <xsl:value-of select="$js:year"/></small>
+		</div>
+	</xsl:template>
+
+	<xsl:template name="login:card-form">
+		<form class="form-signin" action="javascript:void(0);" onsubmit="var username=document.getElementById('username'); var password=document.getElementById('password'); xover.session.login(username, password, `{$session:connection_id}`);">
+			<xsl:choose>
+				<xsl:when test="$session:status='authorized'">
+					<button type="button" class="btn btn-primary w-100">
+						<xsl:attribute name="onclick"><xsl:choose>
+							<xsl:when test="$site:seed='#login'">window.location='#'</xsl:when>
+							<xsl:otherwise>xo.stores.seed.render()</xsl:otherwise>
+						</xsl:choose></xsl:attribute>
+						Continuar
+					</button>
+				</xsl:when>
+				<xsl:otherwise>
+					<div class="login-field">
+						<label for="username">Usuario</label>
+						<input type="text" id="username" class="form-control" autocomplete="username" required="" autofocus="" xo-slot="username">
+							<xsl:attribute name="value"><xsl:choose>
+								<xsl:when test="@username"><xsl:value-of select="@username"/></xsl:when>
+								<xsl:otherwise><xsl:value-of select="$session:user_login"/></xsl:otherwise>
+							</xsl:choose></xsl:attribute>
+						</input>
+					</div>
+					<div class="login-field">
+						<label for="password">Contraseña</label>
+						<input type="password" id="password" class="form-control" autocomplete="current-password" required=""/>
+					</div>
+					<xsl:call-template name="login:submit-button"/>
+				</xsl:otherwise>
+			</xsl:choose>
+		</form>
+	</xsl:template>
+
+	<xsl:template name="login:card-providers">
+		<xsl:variable name="google" select="normalize-space($meta:google-signin-client_id)"/>
+		<xsl:variable name="microsoft" select="normalize-space($meta:microsoft-signin-client_id)"/>
+		<xsl:choose>
+			<xsl:when test="$js:secure='true' and ($google or $microsoft)">
+				<div class="login-alternatives">
+					<div class="login-divider" aria-hidden="true">O</div>
+					<div class="login-providers">
+						<xsl:if test="$google">
+							<div xo-static="self::*">
+								<div id="g_id_onload" data-client_id="{$google}" data-callback="onGoogleLogin" data-auto_prompt="false"/>
+								<div class="g_id_signin" data-type="standard" data-size="large" data-theme="outline" data-text="continue_with" data-logo_alignment="left"/>
+							</div>
+							<script src="https://accounts.google.com/gsi/client" async="async" defer="defer"/>
+						</xsl:if>
+						<xsl:if test="$microsoft">
+							<script src="https://alcdn.msauth.net/browser/2.14.0/js/msal-browser.min.js"></script>
+							<button type="button" class="btn btn-outline-secondary w-100" onclick="login_function()">
+								<xsl:if test="$session:status='authorizing'"><xsl:attribute name="disabled">disabled</xsl:attribute></xsl:if>
+								Continuar con Microsoft
+							</button>
+						</xsl:if>
+					</div>
+				</div>
+			</xsl:when>
+			<xsl:when test="$google or $microsoft">
+				<p class="small text-muted mt-3 mb-0">El acceso con un proveedor externo requiere HTTPS.</p>
+			</xsl:when>
+		</xsl:choose>
+	</xsl:template>
+
+	<xsl:template name="login:card-links">
+		<xsl:variable name="reset" select="normalize-space($meta:login-reset-url)"/>
+		<xsl:variable name="account" select="normalize-space($meta:login-switch-account-url)"/>
+		<xsl:variable name="help" select="normalize-space($meta:login-help-url)"/>
+		<xsl:if test="$reset or $account or $help">
+			<nav class="login-links" aria-label="Opciones de acceso">
+				<xsl:if test="$reset"><a href="{$reset}">Restablecer contraseña</a></xsl:if>
+				<xsl:if test="$account"><a href="{$account}">Entrar con otra cuenta</a></xsl:if>
+				<xsl:if test="$help"><a href="{$help}">Ayuda para iniciar sesión</a></xsl:if>
+			</nav>
+		</xsl:if>
+	</xsl:template>
 
 	<xsl:template name="login:form">
 		<form class="form-signin" onsubmit="var username=document.getElementById('username'); var password=document.getElementById('password'); xover.session.login( username, password, `{$session:connection_id}`);" action="javascript:void(0);">

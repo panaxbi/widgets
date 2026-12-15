@@ -1,0 +1,1203 @@
+<template shadowrootmode="open" label="Tu lugar" map="">
+  <script>
+    const pageUrl = new URL(location.href);
+    const pageParams = new URLSearchParams(pageUrl.hash.slice(1));
+    const locationId = pageParams.has('cantabria') ? 'cantabria' : pageUrl.searchParams.get('locacion');
+    const placeLocation = ['teatro', 'cantabria', 'andalucia'].includes(locationId) ? locationId : 'casa';
+    const basePlacesKey = 'neibora.place-guide.visual-places.v1';
+    const visualPlacesKey = placeLocation === 'casa' ? basePlacesKey : basePlacesKey + '.' + placeLocation;
+    const sharedListKey = visualPlacesKey + '.shared';
+    const shortestTurn = (from, to) => ((to - from + 540) % 360 + 360) % 360 - 180;
+    const hasVisualPoint = place => Number.isSafeInteger(place?.map) && place.map > 0 &&
+      [place.x, place.y, place.z].every(Number.isFinite);
+    const hasGpsPoint = point => point && Number.isFinite(point.latitude) && Math.abs(point.latitude) <= 90 &&
+      Number.isFinite(point.longitude) && Math.abs(point.longitude) <= 180 &&
+      Number.isFinite(point.accuracy) && point.accuracy >= 0 && point.accuracy <= 100;
+    const placeKey = place => JSON.stringify(hasVisualPoint(place) ?
+      [place.map, place.x, place.y, place.z, place.name] : [place.name, place.gps.latitude, place.gps.longitude]);
+    function parseParkingPoint(link) {
+      const raw = new URLSearchParams(link.hash.slice(1)).get('parking');
+      if (!raw) return null;
+      try {
+        const point = JSON.parse(raw);
+        if (hasGpsPoint(point)) return {latitude:point.latitude,longitude:point.longitude,accuracy:point.accuracy};
+      } catch {}
+      return null;
+    }
+    function parseVisualPlace(link) {
+      const params = new URLSearchParams(link.hash.slice(1));
+      const encoded = params.get('chair') || params.get('place');
+      if (!encoded) return null;
+      const place = JSON.parse(encoded);
+      const gps = hasGpsPoint(place?.gps) ? place.gps : parseParkingPoint(link);
+      if (!hasVisualPoint(place) && !gps) throw Error('El enlace no contiene un lugar válido.');
+      const name = typeof place.name === 'string' ? place.name.trim().slice(0, 100) : '';
+      const result = {name:name || (hasVisualPoint(place) ? 'Silla' : 'Lugar')};
+      if (hasVisualPoint(place)) Object.assign(result, {map:place.map,x:place.x,y:place.y,z:place.z});
+      if (gps) result.gps = {latitude:gps.latitude,longitude:gps.longitude,accuracy:gps.accuracy};
+      return result;
+    }
+    const dot = (a, b) => a.reduce((sum, value, index) => sum + value * b[index], 0);
+    function cameraVector(place, pose) {
+      const delta = [place.x - pose.px, place.y - pose.py, place.z - pose.pz];
+      // Immersal REST image axes: +Z forward and +Y down.
+      const [cameraX, cameraY, depth] = [0, 1, 2].map(col =>
+        delta.reduce((sum, value, row) => sum + value * pose['r' + row + col], 0));
+      if (![cameraX, cameraY, depth].every(Number.isFinite)) throw Error('Immersal devolvió una orientación incompleta.');
+      return [cameraX, cameraY, depth];
+    }
+    function projectCameraVector([cameraX, cameraY, depth], fx, ox, oy) {
+      if (depth <= 0) return null;
+      return {x: (ox + fx * cameraX / depth) / (2 * ox), y: (oy + fx * cameraY / depth) / (2 * oy)};
+    }
+    function deviceCameraAxes(event, screenAngle) {
+      const radians = Math.PI / 180;
+      const angles = [event.alpha, event.beta, event.gamma];
+      if (!angles.every(Number.isFinite)) return null;
+      const [alpha, beta, gamma] = angles.map(value => value * radians);
+      const [ca, cb, cg] = [alpha, beta, gamma].map(Math.cos);
+      const [sa, sb, sg] = [alpha, beta, gamma].map(Math.sin);
+      // Device Orientation's intrinsic Z-X-Y rotation, expressed as device axes in world space.
+      const right = [ca*cg - sa*sb*sg, sa*cg + ca*sb*sg, -cb*sg];
+      const up = [-sa*cb, ca*cb, sb];
+      const towardViewer = [ca*sg + sa*sb*cg, sa*sg - ca*sb*cg, cb*cg];
+      const angle = screenAngle * radians;
+      return [
+        right.map((value, i) => value * Math.cos(angle) - up[i] * Math.sin(angle)),
+        right.map((value, i) => -value * Math.sin(angle) - up[i] * Math.cos(angle)),
+        towardViewer.map(value => -value)
+      ];
+    }
+    function adjustCameraVector(vector, atCapture, current) {
+      if (!atCapture || !current) return vector;
+      const world = [0, 1, 2].map(row => atCapture.reduce((sum, axis, col) => sum + axis[row] * vector[col], 0));
+      return current.map(axis => dot(axis, world));
+    }
+    function transformPoint(matrix, [x, y, z]) {
+      return [0, 1, 2, 3].map(i => matrix[i]*x + matrix[i+4]*y + matrix[i+8]*z + matrix[i+12]);
+    }
+    function cameraIntrinsics(matrix, width, height) {
+      return {
+        fx: matrix[0] * width / 2, fy: matrix[5] * height / 2,
+        ox: (1 - matrix[8]) * width / 2, oy: (1 + matrix[9]) * height / 2
+      };
+    }
+    function createXrCameraReader(document, gl) {
+      const shader = (type, code) => {
+        const result = gl.createShader(type);
+        gl.shaderSource(result, code);
+        gl.compileShader(result);
+        if (!gl.getShaderParameter(result, gl.COMPILE_STATUS)) throw Error('No se pudo preparar la captura WebXR.');
+        return result;
+      };
+      const program = gl.createProgram();
+      const vertex = shader(gl.VERTEX_SHADER, 'attribute vec2 p; varying vec2 uv; void main(){uv=p*.5+.5;gl_Position=vec4(p,0.,1.);}');
+      // Invert the texture for readPixels, whose first row is at the bottom.
+      const fragment = shader(gl.FRAGMENT_SHADER, 'precision mediump float; varying vec2 uv; uniform sampler2D image; void main(){gl_FragColor=vec4(texture2D(image,vec2(uv.x,1.-uv.y)).rgb,1.);}');
+      gl.attachShader(program, vertex);
+      gl.attachShader(program, fragment);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error('No se pudo preparar la cámara WebXR.');
+      const location = gl.getAttribLocation(program, 'p');
+      const vertices = gl.createBuffer(), target = gl.createTexture(), framebuffer = gl.createFramebuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d', {alpha:false});
+      let pixels;
+      return (texture, width, height) => {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        try {
+          if (canvas.width !== width || canvas.height !== height || !pixels) {
+            canvas.width = width;
+            canvas.height = height;
+            pixels = context.createImageData(width, height);
+            gl.bindTexture(gl.TEXTURE_2D, target);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+          }
+          gl.useProgram(program);
+          gl.viewport(0, 0, width, height);
+          gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
+          gl.enableVertexAttribArray(location);
+          gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0);
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(pixels.data.buffer));
+          context.putImageData(pixels, 0, 0);
+          return canvas;
+        } finally {
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        }
+      };
+    }
+    function triangulate(first, second) {
+      const a = first.direction, b = second.direction;
+      const offset = first.origin.map((value, i) => value - second.origin[i]);
+      const cosine = dot(a, b);
+      const denominator = 1 - cosine * cosine;
+      if (denominator < Math.sin(5 * Math.PI / 180) ** 2) {
+        throw Error('Las vistas son demasiado parecidas. Da un paso más al costado y repite la segunda foto.');
+      }
+      const alongFirst = (cosine * dot(b, offset) - dot(a, offset)) / denominator;
+      const alongSecond = (dot(b, offset) - cosine * dot(a, offset)) / denominator;
+      if (Math.min(alongFirst, alongSecond) <= 0) throw Error('Las marcas no apuntan al mismo punto. Repite la segunda foto.');
+      const points = [first, second].map(({origin, direction}, i) =>
+        origin.map((value, j) => value + direction[j] * [alongFirst, alongSecond][i]));
+      if (Math.hypot(...points[0].map((value, i) => value - points[1][i])) > .05 * Math.min(alongFirst, alongSecond)) {
+        throw Error('Las marcas no coinciden. Toca el mismo centro del asiento en la segunda foto.');
+      }
+      return points[0].map((value, i) => (value + points[1][i]) / 2);
+    }
+
+    constructor.extend({
+      init() {
+        this.stopGuide?.();
+        const p = this.parts;
+        p.visual.hidden = !this.hasAttribute('immersal-endpoint');
+        p.visualCamera.onclick = () => this.toggleCamera();
+        p.liveToggle.onclick = () => this._liveGuide ? this.stopGuide() : this.startVisualGuide();
+        p.xrStart.onclick = () => this.startSpatialGuide();
+        p.xrTest.onclick = () => this.testSpatialSession();
+        p.capture.onclick = () => this.captureChair();
+        p.captureGps.onclick = () => this.captureGpsPoint();
+        p.saveGps.onclick = () => this.saveGpsPlace();
+        p.clearGps.onclick = () => {
+          this._draftGps = null;
+          this.dispatchEvent(new CustomEvent('place-gps-captured', {bubbles:true,composed:true,detail:null}));
+          p.saveGps.hidden = p.clearGps.hidden = true;
+          p.gpsStatus.textContent = 'Punto GPS quitado del registro.';
+        };
+        p.snapshot.onclick = event => this.markSeat(event.clientX, event.clientY);
+        p.resetSeat.onclick = () => {
+          this._firstSeatRay = this._seatFrame = null;
+          p.snapshot.hidden = p.invitation.hidden = p.share.hidden = p.resetSeat.hidden = true;
+          p.capture.textContent = 'Capturar primera vista';
+          p.visualStatus.textContent = 'Encuadra el asiento y captura la primera vista.';
+        };
+        p.share.onclick = async () => {
+          try { await navigator.clipboard.writeText(p.invitation.value); p.visualStatus.textContent = 'Enlace copiado.'; }
+          catch { p.invitation.select(); p.visualStatus.textContent = 'Copia el enlace seleccionado.'; }
+        };
+        try {
+          const place = this._linkedPlace = parseVisualPlace(location);
+          const chair = this._chair = hasVisualPoint(place) ? place : null;
+          this._parkingPoint = place?.gps;
+          p.gpsRegistration.hidden = Boolean(place);
+          if (chair) {
+            this._chair = chair;
+            p.visualTitle.textContent = chair.name;
+            p.placeNameField.hidden = true;
+            p.capture.textContent = 'Buscar en esta imagen';
+            p.liveToggle.hidden = p.visual.hidden;
+            p.liveNotice.hidden = p.visual.hidden;
+            if (!p.visual.hidden && !this.hasAttribute('no-webxr') && navigator.xr) {
+              navigator.xr.isSessionSupported('immersive-ar').then(supported => {
+                p.xrStart.hidden = !supported;
+                p.xrTest.hidden = !supported;
+              }).catch(() => {});
+            }
+            p.hint.textContent = 'Abre la cámara y enfoca la zona donde se registró este lugar.';
+            p.saveInvitation.hidden = p.visual.hidden;
+            p.saveInvitation.onclick = async () => {
+              try {
+                const synced = await this.saveVisualPlace(chair);
+                p.visualStatus.textContent = synced ? 'Lugar guardado en la lista compartida.' :
+                  this._visualListKey ? 'Lugar guardado en este celular. Abre la lista y pulsa Actualizar lista para sincronizarlo.' :
+                  'Lugar guardado en la lista de este navegador.';
+              } catch {
+                p.visualStatus.textContent = 'El navegador no pudo guardar el lugar.';
+              }
+            };
+          }
+        } catch { p.visualStatus.textContent = 'Invitación no válida.'; }
+        if (!p.visual.hidden && !this._linkedPlace) this.loadVisualMaps();
+        try { this.configureSharedPlaces(); }
+        catch { p.syncStatus.textContent = 'El navegador no permitió guardar el acceso a la lista.'; p.sharedControls.hidden = false; }
+        this.renderVisualPlaces();
+        p.start.onclick = () => this.startGuide();
+        p.visualFinish.onclick = () => this.finishWithCamera();
+        p.stop.onclick = () => this.stopGuide();
+        p.next.onclick = () => this.advance();
+        p.camera.onclick = () => this.toggleCamera();
+        this._disconnectObserver?.disconnect();
+        this._disconnectObserver = new MutationObserver(() => {
+          if (!this.isConnected) { this.stopGuide(); this._disconnectObserver.disconnect(); }
+        });
+        this._disconnectObserver.observe(this.ownerDocument, { childList: true, subtree: true });
+        if (this._parkingPoint) {
+          this.configuration = {label:'Destino', assignment:this._linkedPlace.name,
+            route:[{...this._parkingPoint,label:this._linkedPlace.name}]};
+          p.next.hidden = true;
+          this.setGuideMode('outdoor');
+        } else if (this.hasAttribute('guide-mode')) {
+          this.setGuideMode(this._chair ? 'indoor' : this.getAttribute('guide-mode'));
+        }
+        this.renderGuide();
+      },
+      setGuideMode(mode, keepCamera = false) {
+        const p = this.parts;
+        this.stopGuide(keepCamera);
+        this._guideMode = mode;
+        p.visual.hidden = mode === 'outdoor' || !this.hasAttribute('immersal-endpoint');
+        p.guideHeader.hidden = p.guideFooter.hidden = mode === 'indoor';
+        p.gpsOverlay.hidden = mode === 'indoor';
+        p.scene.hidden = mode === 'indoor' && !this._stream;
+        if (mode === 'indoor') {
+          try { this.configureSharedPlaces(); }
+          catch { p.syncStatus.textContent = 'No se pudo abrir la lista compartida en este navegador.'; }
+          this.renderVisualPlaces();
+        }
+        p.visualFinish.hidden = mode !== 'outdoor' || !this._parkingPoint || !this._chair;
+        p.start.textContent = this._linkedPlace ? 'Iniciar guía al lugar' : mode === 'outdoor' ? 'Iniciar guía por GPS' : 'Guíame';
+        this.renderGuide();
+      },
+      finishWithCamera() {
+        if (!this._parkingPoint || !this._chair || this._guideMode !== 'outdoor') return;
+        this.setGuideMode('indoor', Boolean(this._stream));
+        this.parts.hint.textContent = 'Enfoca los detalles fijos del área escaneada para ubicar el lugar.';
+        this.startVisualGuide();
+      },
+      async loadVisualMaps() {
+        const p = this.parts;
+        const scoped = this.hasAttribute('demo-locations');
+        if (scoped) p.capture.disabled = true;
+        try {
+          const response = await fetch(this.getAttribute('immersal-endpoint'));
+          if (!response.ok) return;
+          let maps = await response.json();
+          if (!Array.isArray(maps)) return;
+          if (scoped) {
+            maps = maps.filter(({id, name}) => placeLocation === 'casa' ?
+              id === 154085 || id === 154086 || /^Casa\b/i.test(name) :
+              typeof name === 'string' && name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').startsWith(placeLocation));
+            p.visualCamera.disabled = p.capture.disabled = !maps.length;
+            p.visualMapStatus.textContent = maps.length ? '' : 'Esta locación todavía no tiene un mapa de cámara configurado.';
+            if (maps.length === 1) p.visualMap.replaceChildren(new Option(maps[0].name,String(maps[0].id)));
+          }
+          if (!Array.isArray(maps) || maps.length < 2) return;
+          p.visualMap.replaceChildren(...maps.map(({id, name}) => new Option(name, String(id))));
+          p.visualMapField.hidden = false;
+          p.visualMap.onchange = () => {
+            this._firstSeatRay = this._seatFrame = null;
+            p.snapshot.hidden = p.invitation.hidden = p.share.hidden = p.resetSeat.hidden = true;
+            p.capture.textContent = 'Capturar primera vista';
+            p.visualStatus.textContent = 'Mapa seleccionado: ' + p.visualMap.selectedOptions[0].textContent;
+          };
+        } catch { /* Existing single-map integrations can omit map discovery. */ }
+      },
+      visualPlaceUrl(place) {
+        const url = new URL(location.href);
+        if (this.hasAttribute('demo-locations')) url.searchParams.set('locacion', placeLocation);
+        const {gps, ...target} = place;
+        const params = new URLSearchParams();
+        if (hasVisualPoint(place)) {
+          params.set('chair', JSON.stringify(target));
+          if (gps) params.set('parking', JSON.stringify(gps));
+        } else params.set('place', JSON.stringify({name:place.name,gps}));
+        if (placeLocation === 'cantabria' && gps && typeof window.cantabriaPlanFor === 'function') {
+          const plan = window.cantabriaPlanFor(gps);
+          if (plan) params.set('cantabria', JSON.stringify(plan));
+        }
+        url.hash = params.toString();
+        return url.href;
+      },
+      readVisualPlaces() {
+        const places = JSON.parse(localStorage.getItem(visualPlacesKey) || '[]');
+        let legacy = [];
+        if (placeLocation === 'casa') {
+          try { legacy = JSON.parse(localStorage.getItem('neibora.place-guide.demo.v1') || '[]'); } catch {}
+        }
+        const gpsOnly = Array.isArray(legacy) ? legacy.filter(place => place?.mode === 'gps' && hasGpsPoint(place))
+          .map(({name,latitude,longitude,accuracy}) => ({name,gps:{latitude,longitude,accuracy}})) : [];
+        return [...new Map([...gpsOnly, ...(Array.isArray(places) ? places : [])]
+          .filter(place => typeof place?.name === 'string' && (hasVisualPoint(place) || hasGpsPoint(place.gps)))
+          .map(place => [placeKey(place), place])).values()];
+      },
+      saveVisualPlace(place) {
+        const places = this.readVisualPlaces();
+        const matches = entry => placeKey(entry) === placeKey(place);
+        const prior = places.find(matches);
+        if (!place.gps && prior?.gps) place = {...place,gps:prior.gps};
+        localStorage.setItem(visualPlacesKey, JSON.stringify([place, ...places.filter(entry => !matches(entry))]));
+        if (this._visualListKey) {
+          const pendingKey = visualPlacesKey + '.pending.' + this._visualListKey;
+          const pending = JSON.parse(localStorage.getItem(pendingKey) || '[]');
+          localStorage.setItem(pendingKey, JSON.stringify([place, ...pending.filter(entry => !matches(entry))]));
+          return this.syncVisualPlaces();
+        }
+      },
+      async captureGpsPoint(place) {
+        const p = this.parts;
+        if (!navigator.geolocation) { p.gpsStatus.textContent = 'El navegador no ofrece ubicación.'; return; }
+        if (this._readingGps) return;
+        this._readingGps = true;
+        p.captureGps.disabled = p.saveGps.disabled = true;
+        const status = place ? p.savedStatus : p.gpsStatus;
+        status.textContent = 'Obteniendo punto GPS…';
+        try {
+          const {coords} = await new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(
+            resolve, reject, {enableHighAccuracy:true, maximumAge:0, timeout:20000}
+          ));
+          const {latitude,longitude,accuracy} = coords;
+          const gps = {latitude,longitude,accuracy};
+          if (!hasGpsPoint(gps) || accuracy > 25) {
+            status.textContent = 'El GPS está impreciso. Intenta desde la entrada o una zona a cielo abierto.';
+            return;
+          }
+          this.dispatchEvent(new CustomEvent('place-gps-captured', {bubbles:true,composed:true,detail:gps}));
+          if (place) {
+            const synced = await this.saveVisualPlace({...place,gps});
+            this.renderVisualPlaces();
+            p.savedStatus.textContent = synced ? 'Punto GPS añadido a ' + place.name + '.' :
+              'Punto GPS guardado en este navegador para ' + place.name + '.';
+          } else {
+            this._draftGps = gps;
+            p.saveGps.hidden = p.clearGps.hidden = false;
+            status.textContent = 'Punto GPS capturado (±' + Math.round(accuracy) + ' m). Puedes añadir el punto exacto con la cámara.';
+          }
+        } catch { status.textContent = 'No se pudo guardar el GPS. Revisa el permiso de ubicación.'; }
+        finally { this._readingGps = p.captureGps.disabled = p.saveGps.disabled = false; }
+      },
+      async saveGpsPlace() {
+        const p = this.parts, name = p.placeName.value.trim();
+        if (!name) { p.gpsStatus.textContent = 'Escribe el nombre del lugar.'; p.placeName.focus(); return; }
+        if (!this._draftGps) return;
+        const place = {name,gps:this._draftGps};
+        try {
+          const synced = await this.saveVisualPlace(place);
+          this.renderVisualPlaces();
+          p.invitation.value = this.visualPlaceUrl(place);
+          p.invitation.hidden = p.share.hidden = false;
+          p.gpsStatus.textContent = synced ? 'Lugar guardado en la lista compartida.' : 'Lugar guardado en este navegador.';
+        } catch { p.gpsStatus.textContent = 'No se pudo guardar el lugar.'; }
+      },
+      configureSharedPlaces() {
+        const p = this.parts;
+        const endpoint = this.getAttribute('places-endpoint');
+        if (!endpoint || p.visual.hidden) return;
+        const linkKey = new URLSearchParams(location.hash.slice(1)).get('list');
+        const valid = key => /^[a-f0-9]{48}$/.test(key || '');
+        const remembered = localStorage.getItem(sharedListKey);
+        this._visualListKey = valid(linkKey) ? linkKey : valid(remembered) ? remembered : null;
+        if (this._linkedPlace) return;
+        if (valid(linkKey)) localStorage.setItem(sharedListKey, linkKey);
+        p.sharedControls.hidden = false;
+        p.shareList.onclick = async () => {
+          try {
+            if (!this._visualListKey) {
+              const places = this.readVisualPlaces();
+              this._visualListKey = Array.from(crypto.getRandomValues(new Uint8Array(24)), byte =>
+                byte.toString(16).padStart(2, '0')).join('');
+              localStorage.setItem(sharedListKey, this._visualListKey);
+              localStorage.setItem(visualPlacesKey + '.pending.' + this._visualListKey, JSON.stringify(places));
+            }
+            if (!await this.syncVisualPlaces()) return;
+            const url = new URL(location.href);
+            if (this.hasAttribute('demo-locations')) url.searchParams.set('locacion', placeLocation);
+            url.hash = new URLSearchParams({list:this._visualListKey}).toString();
+            try {
+              await navigator.clipboard.writeText(url.href);
+              p.syncStatus.textContent = 'Enlace privado de la lista copiado.';
+            } catch {
+              p.savedLink.value = url.href;
+              p.savedLink.hidden = false;
+              p.savedLink.focus();
+              p.savedLink.select();
+              p.syncStatus.textContent = 'Copia el enlace privado seleccionado.';
+            }
+          } catch { p.syncStatus.textContent = 'No se pudo preparar el enlace de la lista.'; }
+        };
+        p.refreshList.onclick = () => this.syncVisualPlaces();
+        p.recoverPlace.onclick = async () => {
+          const raw = p.recoverLink.value.trim();
+          let place;
+          try {
+            const link = new URL(raw);
+            if (!['http:', 'https:'].includes(link.protocol)) throw Error();
+            place = parseVisualPlace(link);
+            if (!place) throw Error();
+          } catch {
+            p.syncStatus.textContent = 'Pega el enlace completo de un lugar registrado con la cámara.';
+            return;
+          }
+          try {
+            const synced = await this.saveVisualPlace(place);
+            this.renderVisualPlaces();
+            p.recoverLink.value = '';
+            p.syncStatus.textContent = synced ? place.name + ' se añadió a la lista compartida.' :
+              this._visualListKey ? place.name + ' se guardó en este celular. Pulsa Actualizar lista para reintentar.' :
+              place.name + ' se guardó en este celular. Pulsa Compartir lista entre celulares para subirlo.';
+          } catch { p.syncStatus.textContent = 'El navegador no pudo guardar el lugar.'; }
+        };
+        p.importLocal.onclick = async () => {
+          try {
+            const pendingKey = visualPlacesKey + '.pending.' + this._visualListKey;
+            const pending = JSON.parse(localStorage.getItem(pendingKey) || '[]');
+            const places = [...new Map([...this.readVisualPlaces(), ...pending]
+              .map(place => [placeKey(place), place])).values()];
+            localStorage.setItem(pendingKey, JSON.stringify(places));
+            await this.syncVisualPlaces();
+          } catch { p.syncStatus.textContent = 'No se pudieron leer los lugares de este celular.'; }
+        };
+        if (this._visualListKey) this.syncVisualPlaces();
+      },
+      syncVisualPlaces() {
+        const p = this.parts, listKey = this._visualListKey;
+        if (!listKey) return Promise.resolve(false);
+        const pendingKey = visualPlacesKey + '.pending.' + listKey;
+        const synchronize = async () => {
+          p.syncStatus.textContent = 'Actualizando lista…';
+          try {
+            const pending = localStorage.getItem(pendingKey);
+            const headers = {'X-Place-List':listKey};
+            const response = await fetch(this.getAttribute('places-endpoint'), pending ? {
+              method:'POST', headers:{...headers,'Content-Type':'application/json'}, body:pending
+            } : {headers});
+            if (!response.ok) throw Error('No disponible');
+            const places = await response.json();
+            if (!Array.isArray(places)) throw Error('Respuesta no válida');
+            if (pending) {
+              const received = new Map(places.map(place => [placeKey(place), place]));
+              if (JSON.parse(pending).some(place => place.gps &&
+                  JSON.stringify(place.gps) !== JSON.stringify(received.get(placeKey(place))?.gps))) {
+                throw Error('El servidor no conserva el GPS de los lugares.');
+              }
+              if (localStorage.getItem(pendingKey) === pending) localStorage.removeItem(pendingKey);
+            }
+            this._sharedVisualPlaces = places;
+            this.renderVisualPlaces();
+            p.refreshList.hidden = false;
+            p.shareList.textContent = 'Copiar enlace de la lista';
+            p.syncStatus.textContent = 'Lista actualizada desde el servidor.';
+            return true;
+          } catch {
+            p.refreshList.hidden = false;
+            p.syncStatus.textContent = 'No se pudo sincronizar. Pulsa Actualizar lista para reintentar.';
+            return false;
+          }
+        };
+        this._visualSync = (this._visualSync || Promise.resolve()).then(synchronize);
+        return this._visualSync;
+      },
+      renderVisualPlaces() {
+        const p = this.parts;
+        p.savedVisual.hidden = p.visual.hidden || Boolean(this._linkedPlace);
+        if (p.savedVisual.hidden) return;
+        try {
+          const pending = this._visualListKey && JSON.parse(localStorage.getItem(visualPlacesKey + '.pending.' + this._visualListKey) || '[]');
+          const localPlaces = this.readVisualPlaces();
+          const sharedEntries = new Map((this._sharedVisualPlaces || []).map(place => [placeKey(place), place]));
+          p.importLocal.hidden = !this._visualListKey || !this._sharedVisualPlaces ||
+            !localPlaces.some(place => !sharedEntries.has(placeKey(place)) ||
+              (place.gps && !sharedEntries.get(placeKey(place)).gps));
+          const places = this._sharedVisualPlaces ? [...new Map(
+            [...this._sharedVisualPlaces, ...pending].map(place => [placeKey(place), place])
+          ).values()] : localPlaces;
+          p.savedList.replaceChildren();
+          p.savedStatus.textContent = places.length ? '' : this._sharedVisualPlaces ?
+            'La lista compartida todavía está vacía.' : 'Todavía no hay lugares guardados.';
+          for (const place of places) {
+            const item = document.createElement('li');
+            const label = document.createElement('strong');
+            label.textContent = place.name;
+            const sources = document.createElement('small');
+            sources.textContent = ' · ' + (hasVisualPoint(place) ? (place.gps ? 'GPS y cámara' : 'Cámara') : 'GPS');
+            const find = document.createElement('a');
+            find.textContent = 'Buscar';
+            find.href = this.visualPlaceUrl(place);
+            find.target = '_blank';
+            find.rel = 'noopener';
+            find.setAttribute('aria-label', 'Buscar ' + place.name);
+            const copy = document.createElement('button');
+            copy.type = 'button';
+            copy.textContent = 'Copiar enlace';
+            copy.setAttribute('aria-label', 'Copiar enlace de ' + place.name);
+            copy.onclick = async () => {
+              p.savedLink.hidden = true;
+              try {
+                await navigator.clipboard.writeText(find.href);
+                p.savedStatus.textContent = 'Enlace copiado para ' + place.name + '.';
+              } catch {
+                p.savedLink.value = find.href;
+                p.savedLink.hidden = false;
+                p.savedLink.focus();
+                p.savedLink.select();
+                p.savedStatus.textContent = 'Copia el enlace seleccionado.';
+              }
+            };
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+            actions.append(find, copy);
+            if (hasVisualPoint(place) && !place.gps) {
+              const addGps = document.createElement('button');
+              addGps.type = 'button';
+              addGps.textContent = 'Añadir GPS aquí';
+              addGps.setAttribute('aria-label', 'Añadir mi ubicación GPS a ' + place.name);
+              addGps.onclick = () => this.captureGpsPoint(place);
+              actions.append(addGps);
+            }
+            item.append(label, sources, actions);
+            p.savedList.append(item);
+          }
+        } catch {
+          p.savedStatus.textContent = 'El navegador no dejó leer la lista de lugares.';
+        }
+      },
+      markSeat(clientX, clientY) {
+        const capture = this._seatFrame;
+        if (!capture) return;
+        const p = this.parts, canvas = p.snapshot;
+        const bounds = canvas.getBoundingClientRect();
+        const x = (clientX - bounds.left) * canvas.width / bounds.width;
+        const y = (clientY - bounds.top) * canvas.height / bounds.height;
+        if (!(x >= 0 && x < canvas.width && y >= 0 && y < canvas.height)) return;
+        this._seatFrame = null;
+        const {pose, fx, ox, oy} = capture;
+        const pixelRay = [(x - ox) / fx, (y - oy) / fx, 1];
+        const direction = [0, 1, 2].map(row => dot(pixelRay, [0, 1, 2].map(col => pose['r'+row+col])));
+        const length = Math.hypot(...direction);
+        const ray = {origin:[pose.px,pose.py,pose.pz], direction:direction.map(value => value / length), map:pose.map};
+        if (!this._firstSeatRay) {
+          this._firstSeatRay = ray;
+          this.drawSeat(canvas.getContext('2d'), x, y);
+          p.capture.textContent = 'Capturar segunda vista';
+          p.visualStatus.textContent = 'Da un paso al costado, mantén el asiento visible y captura la segunda vista.';
+          return;
+        }
+        try {
+          const [seatX, seatY, seatZ] = triangulate(this._firstSeatRay, ray);
+          const place = {map:pose.map,x:seatX,y:seatY,z:seatZ,name:capture.name};
+          if (this._draftGps) place.gps = this._draftGps;
+          p.invitation.value = this.visualPlaceUrl(place);
+          this.drawSeat(canvas.getContext('2d'), x, y);
+          this._firstSeatRay = null;
+          p.capture.textContent = 'Capturar primera vista';
+          p.invitation.hidden = p.share.hidden = false;
+          try {
+            this.saveVisualPlace(place);
+            this.renderVisualPlaces();
+            p.visualStatus.textContent = place.name + ' se guardó en la lista.';
+            this._draftGps = null;
+            p.saveGps.hidden = p.clearGps.hidden = true;
+            p.gpsStatus.textContent = '';
+          } catch {
+            p.visualStatus.textContent = 'El navegador no pudo guardar el lugar. Copia el enlace para conservarlo.';
+          }
+        } catch (error) {
+          p.visualStatus.textContent = error.message;
+        }
+      },
+      drawSeat(ctx, x, y) {
+        ctx.beginPath(); ctx.arc(x,y,14,0,Math.PI*2); ctx.fillStyle='#005c53'; ctx.fill();
+        ctx.lineWidth=4; ctx.strokeStyle='white'; ctx.stroke();
+      },
+      async locateVisualFrame(frame, expectedMap, signal, intrinsics) {
+        if (!intrinsics) {
+          const fov = Number(this.parts.fieldAngle.value);
+          if (!(fov >= 25 && fov <= 120)) throw Error('Usa un ángulo horizontal entre 25 y 120 grados.');
+          const ox = frame.width / 2, oy = frame.height / 2;
+          const fx = ox / Math.tan(fov * Math.PI / 360);
+          intrinsics = {fx, fy:fx, ox, oy};
+        }
+        const response = await fetch(this.getAttribute('immersal-endpoint'), {
+          method:'POST', headers:{'Content-Type':'application/json'}, signal,
+          body:JSON.stringify({b64:frame.toDataURL('image/png').split(',')[1], ...intrinsics, expectedMap})
+        });
+        const pose = await response.json();
+        if (!response.ok) throw Error(pose.message || 'No se pudo reconocer la habitación.');
+        if (![pose.px, pose.py, pose.pz].every(Number.isFinite)) throw Error('Posición no válida.');
+        if (expectedMap != null && pose.map !== expectedMap) throw Error('La cámara se ubicó en otro mapa.');
+        return {pose, ...intrinsics};
+      },
+      async testSpatialSession() {
+        if (this._spatialGuide) return;
+        this.stopGuide();
+        const p = this.parts;
+        p.xrStart.disabled = p.xrTest.disabled = true;
+        p.visualStatus.textContent = 'Probando WebXR básico…';
+        try {
+          const session = await navigator.xr.requestSession('immersive-ar');
+          await session.end();
+          p.visualStatus.textContent = 'WebXR básico sí abre. Si la guía no inicia, el problema está en las funciones adicionales de cámara o de interfaz.';
+        } catch (error) {
+          p.visualStatus.textContent = 'WebXR básico tampoco abre. Revisa Chrome y Servicios de Google Play para RA. ' +
+            (error?.name || '') + ': ' + (error?.message || String(error));
+        } finally {
+          p.xrStart.disabled = p.xrTest.disabled = false;
+        }
+      },
+      async startSpatialGuide() {
+        if (!this._chair || this._spatialGuide) return;
+        this.stopGuide();
+        const p = {...this.parts}, document = this.ownerDocument, view = document.defaultView;
+        const guide = this._spatialGuide = {controller:new AbortController(), nextCapture:0};
+        p.xrStart.disabled = true;
+        // Give WebXR a document-level overlay instead of a node inside XOver's shadow tree.
+        p.xrOverlay = p.xrOverlay.cloneNode(true);
+        for (const part of ['xrCue', 'xrStatus', 'xrStop']) p[part] = p.xrOverlay.querySelector('[part="' + part + '"]');
+        guide.parts = p;
+        document.body.append(p.xrOverlay);
+        p.xrOverlay.hidden = false;
+        p.xrStatus.textContent = 'Enfoca la zona escaneada para ubicarte.';
+        p.xrStop.onclick = () => this.stopSpatialGuide();
+        let phase = 'solicitar la sesión';
+        try {
+          const session = await navigator.xr.requestSession('immersive-ar', {
+            optionalFeatures:['local', 'camera-access', 'dom-overlay'],
+            domOverlay:{root:p.xrOverlay}
+          });
+          if (this._spatialGuide !== guide) { await session.end(); return; }
+          guide.session = session;
+          session.addEventListener('end', () => this.stopSpatialGuide(guide), {once:true});
+          if (session.enabledFeatures && !Array.from(session.enabledFeatures).includes('camera-access')) {
+            throw Error('El navegador admite realidad aumentada, pero no habilitó el acceso a las imágenes de la cámara dentro de WebXR.');
+          }
+          const hasOverlay = Boolean(session.domOverlayState);
+          phase = 'crear el visor 3D';
+          const canvas = document.createElement('canvas');
+          const gl = canvas.getContext('webgl', {alpha:true, xrCompatible:true});
+          if (!gl) throw Error('No se pudo iniciar el visor 3D.');
+          await gl.makeXRCompatible();
+          const layer = new view.XRWebGLLayer(session, gl);
+          session.updateRenderState({baseLayer:layer});
+          phase = 'habilitar el seguimiento de posición';
+          const reference = await session.requestReferenceSpace('local');
+          guide.referenceRevision = 0;
+          reference.addEventListener('reset', () => {
+            guide.referenceRevision++;
+            guide.worldPoint = null;
+            guide.nextCapture = 0;
+            p.xrCue.hidden = true;
+            p.xrStatus.textContent = 'Volviendo a ubicar la cámara en el mapa…';
+          });
+          phase = 'habilitar la captura de cámara';
+          const binding = new view.XRWebGLBinding(session, gl);
+          if (typeof binding.getCameraImage !== 'function') throw Error('Este navegador no ofrece imágenes de cámara a WebXR.');
+          const readCamera = createXrCameraReader(document, gl);
+          const waitForCamera = setTimeout(() => {
+            if (this._spatialGuide !== guide || guide.receivedCamera) return;
+            this.stopSpatialGuide();
+            p.visualStatus.textContent = 'WebXR inició, pero no entregó una imagen de cámara para ubicar el sillón. Puedes usar la guía por cámara normal.';
+          }, 12000);
+          guide.cameraTimeout = waitForCamera;
+          const track = (time, frame) => {
+            if (this._spatialGuide !== guide) return;
+            session.requestAnimationFrame(track);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+            gl.clearColor(0, 0, 0, 0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            const viewer = frame.getViewerPose(reference);
+            const cameraView = viewer?.views[0];
+            if (!cameraView || viewer.emulatedPosition) {
+              p.xrCue.hidden = true;
+              p.xrStatus.textContent = 'Seguimiento interrumpido. Enfoca una zona con más detalles.';
+              return;
+            }
+            const projection = cameraView.projectionMatrix;
+            if (guide.worldPoint) {
+              const cameraPoint = transformPoint(cameraView.transform.inverse.matrix, guide.worldPoint).slice(0, 3);
+              const [x, y, , w] = transformPoint(projection, cameraPoint);
+              if (w > 0) {
+                const inside = Math.abs(x) <= w && Math.abs(y) <= w;
+                const limit = value => Math.max(-.85, Math.min(.85, value));
+                p.xrCue.style.left = (1 + (inside ? x/w : limit(x/w))) * 50 + '%';
+                p.xrCue.style.top = (1 - (inside ? y/w : limit(y/w))) * 50 + '%';
+                p.xrCue.style.transform = inside ? '' : 'rotate(' + Math.atan2(-y, x) + 'rad)';
+                p.xrCue.textContent = inside ? '●' : '➤';
+                p.xrCue.hidden = false;
+                if (!hasOverlay) {
+                  const viewport = layer.getViewport(cameraView);
+                  const pixelX = Math.round(viewport.x + (1 + (inside ? x/w : limit(x/w))) * viewport.width / 2);
+                  const pixelY = Math.round(viewport.y + (1 + (inside ? y/w : limit(y/w))) * viewport.height / 2);
+                  const size = Math.max(6, Math.round(viewport.width * .012));
+                  gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+                  gl.enable(gl.SCISSOR_TEST);
+                  gl.scissor(pixelX - size, pixelY - size, 2 * size, 2 * size);
+                  gl.clearColor(1, 1, 1, 1);
+                  gl.clear(gl.COLOR_BUFFER_BIT);
+                  gl.scissor(pixelX - size + 2, pixelY - size + 2, 2 * size - 4, 2 * size - 4);
+                  gl.clearColor(0, .36, .33, 1);
+                  gl.clear(gl.COLOR_BUFFER_BIT);
+                  gl.disable(gl.SCISSOR_TEST);
+                  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                }
+              } else {
+                p.xrCue.hidden = true;
+              }
+              const message = w > 0 ? this._chair.name : 'El lugar quedó detrás de ti. Gira despacio.';
+              if (p.xrStatus.textContent !== message) p.xrStatus.textContent = message;
+            }
+            if (guide.pending || time < guide.nextCapture || !cameraView.camera) return;
+            guide.pending = true;
+            const camera = cameraView.camera;
+            const width = Math.min(800, camera.width);
+            const height = Math.round(width * camera.height / camera.width);
+            const transform = Float32Array.from(cameraView.transform.matrix);
+            const intrinsics = cameraIntrinsics(projection, width, height);
+            const revision = guide.referenceRevision;
+            let image;
+            try {
+              // Read the frame's camera texture before the XR callback returns.
+              const texture = binding.getCameraImage(camera);
+              if (!texture) { guide.pending = false; return; }
+              image = readCamera(texture, width, height);
+              guide.receivedCamera = true;
+              clearTimeout(guide.cameraTimeout);
+            }
+            catch {
+              guide.pending = false;
+              guide.nextCapture = performance.now() + 2000;
+              p.xrStatus.textContent = 'No se pudo leer la cámara. Prueba la guía por cámara normal.';
+              return;
+            }
+            this.locateVisualFrame(image, this._chair.map, guide.controller.signal, intrinsics).then(({pose}) => {
+              if (this._spatialGuide !== guide || revision !== guide.referenceRevision) return;
+              const [x, y, z] = cameraVector(this._chair, pose);
+              // Convert Immersal camera axes to WebXR axes at the time of capture.
+              guide.worldPoint = transformPoint(transform, [x, -y, -z]).slice(0, 3);
+            }).catch(error => {
+              if (this._spatialGuide === guide && !guide.worldPoint) p.xrStatus.textContent = error.message;
+            }).finally(() => {
+              guide.pending = false;
+              guide.nextCapture = performance.now() + (guide.worldPoint ? 5000 : 1300);
+            });
+          };
+          session.requestAnimationFrame(track);
+        } catch (error) {
+          if (this._spatialGuide !== guide) return;
+          this.stopSpatialGuide();
+          const detail = error?.name && error?.message ? error.name + ': ' + error.message : String(error);
+          p.visualStatus.textContent = 'No se pudo iniciar el seguimiento espacial al ' + phase + '. ' +
+            detail.replace(/\.*$/, '') + '. Puedes usar la guía por cámara normal.';
+        }
+      },
+      stopSpatialGuide(guide = this._spatialGuide) {
+        if (!guide || guide !== this._spatialGuide) return;
+        this._spatialGuide = null;
+        guide.controller.abort();
+        clearTimeout(guide.cameraTimeout);
+        const p = guide.parts;
+        p.xrOverlay.hidden = p.xrCue.hidden = true;
+        p.xrOverlay.remove();
+        p.xrStart.disabled = false;
+        if (guide.session) guide.session.end().catch(() => {});
+      },
+      stopVisualGuide() {
+        const guide = this._liveGuide, p = this.parts;
+        if (!guide) return;
+        this._liveGuide = null;
+        clearTimeout(guide.timer);
+        clearTimeout(guide.expire);
+        cancelAnimationFrame(guide.animation);
+        guide.controller.abort();
+        this.ownerDocument.defaultView.removeEventListener('deviceorientation', guide.onOrientation);
+        this.ownerDocument.removeEventListener('visibilitychange', guide.onVisibility);
+        p.liveVideo.srcObject = null;
+        p.liveStage.hidden = p.liveCue.hidden = true;
+        p.liveToggle.textContent = 'Iniciar guía por cámara';
+        p.capture.disabled = p.visualCamera.disabled = false;
+        p.visualStatus.textContent = 'Guía por cámara detenida.';
+      },
+      renderVisualCue(guide) {
+        const p = this.parts, sample = guide.sample;
+        if (!sample || performance.now() - sample.time > 2400 ||
+            p.liveVideo.videoWidth / p.liveVideo.videoHeight !== sample.ratio) {
+          p.liveCue.hidden = true;
+          return;
+        }
+        const point = projectCameraVector(adjustCameraVector(sample.vector, sample.axes, guide.axes), sample.fx, sample.ox, sample.oy);
+        p.liveCue.hidden = !point;
+        const message = point ? (point.x >= 0 && point.x <= 1 && point.y >= 0 && point.y <= 1 ?
+          'Lugar en el encuadre.' : 'Gira el teléfono en la dirección de la flecha.') :
+          'El lugar queda detrás de la cámara. Gira despacio.';
+        if (p.visualStatus.textContent !== message) p.visualStatus.textContent = message;
+        if (!point) return;
+        const inFrame = point.x >= 0 && point.x <= 1 && point.y >= 0 && point.y <= 1;
+        const clamp = value => Math.max(.07, Math.min(.93, value));
+        p.liveCue.style.left = (inFrame ? point.x : clamp(point.x)) * 100 + '%';
+        p.liveCue.style.top = (inFrame ? point.y : clamp(point.y)) * 100 + '%';
+        p.liveCue.textContent = inFrame ? '●' : '➤';
+        p.liveCue.style.transform = inFrame ? '' : 'rotate(' + Math.atan2(point.y - .5, point.x - .5) + 'rad)';
+      },
+      async startVisualGuide() {
+        const p = this.parts;
+        if (!this._chair || p.capture.disabled || this._liveGuide) return;
+        const guide = this._liveGuide = {controller:new AbortController()};
+        guide.onVisibility = () => { if (this.ownerDocument.hidden) this.stopGuide(); };
+        this.ownerDocument.addEventListener('visibilitychange', guide.onVisibility);
+        p.capture.disabled = p.visualCamera.disabled = true;
+        p.liveToggle.textContent = 'Detener guía por cámara';
+        p.snapshot.hidden = true;
+        p.visualStatus.textContent = 'Abriendo la cámara…';
+        try {
+          const view = this.ownerDocument.defaultView;
+          const orientation = view.DeviceOrientationEvent;
+          const permission = typeof orientation?.requestPermission === 'function'
+            ? orientation.requestPermission().catch(() => 'denied') : Promise.resolve('granted');
+          const camera = this._stream ? Promise.resolve() : this.toggleCamera();
+          if (await permission === 'granted' && this._liveGuide === guide) {
+            guide.onOrientation = event => {
+              guide.axes = deviceCameraAxes(event, view.screen.orientation?.angle ?? view.orientation ?? 0);
+              if (!guide.sample || guide.animation) return;
+              guide.animation = requestAnimationFrame(() => {
+                guide.animation = 0;
+                if (this._liveGuide === guide) this.renderVisualCue(guide);
+              });
+            };
+            view.addEventListener('deviceorientation', guide.onOrientation);
+          }
+          await camera;
+          if (this._liveGuide !== guide) return;
+          if (!this._stream) throw Error('No se pudo abrir la cámara. Revisa el permiso del navegador.');
+          const video = p.liveVideo;
+          video.srcObject = this._stream;
+          p.liveStage.hidden = false;
+          await video.play();
+          if (this._liveGuide !== guide) return;
+          if (this._guideMode === 'indoor') p.scene.hidden = true;
+          p.liveStage.scrollIntoView({block:'nearest'});
+          const frame = this.ownerDocument.createElement('canvas');
+          const context = frame.getContext('2d', {alpha:false});
+          const update = async () => {
+            if (this._liveGuide !== guide) return;
+            const started = performance.now();
+            try {
+              frame.width = Math.min(800, video.videoWidth);
+              frame.height = Math.round(frame.width * video.videoHeight / video.videoWidth);
+              if (!frame.width || !frame.height) throw Error('Esperando imagen de la cámara…');
+              context.drawImage(video, 0, 0, frame.width, frame.height);
+              const ratio = video.videoWidth / video.videoHeight;
+              const sampleTime = performance.now();
+              const axes = guide.axes;
+              const {pose, fx, ox, oy} = await this.locateVisualFrame(frame, this._chair.map, guide.controller.signal);
+              if (this._liveGuide !== guide) return;
+              if (performance.now() - sampleTime > 2400 || video.videoWidth / video.videoHeight !== ratio) {
+                guide.sample = null;
+                p.liveCue.hidden = true;
+                p.visualStatus.textContent = 'Mantén el teléfono quieto un momento para ubicar el lugar.';
+              } else {
+                guide.sample = {vector:cameraVector(this._chair, pose), axes, time:sampleTime, ratio, fx, ox, oy};
+                this.renderVisualCue(guide);
+                clearTimeout(guide.expire);
+                guide.expire = setTimeout(() => { p.liveCue.hidden = true; }, 2400 - (performance.now() - sampleTime));
+              }
+            } catch (error) {
+              if (this._liveGuide !== guide) return;
+              guide.sample = null;
+              p.liveCue.hidden = true;
+              p.visualStatus.textContent = error.message;
+            }
+            if (this._liveGuide === guide) guide.timer = setTimeout(update, Math.max(450, 1300 - (performance.now() - started)));
+          };
+          p.visualStatus.textContent = 'Reconociendo la habitación…';
+          update();
+        } catch (error) {
+          if (this._liveGuide !== guide) return;
+          this.stopGuide();
+          p.visualStatus.textContent = error.message;
+        }
+      },
+      async captureChair() {
+        const p = this.parts;
+        const name = p.placeName.value.trim().slice(0, 100);
+        if (!this._chair && !name) {
+          p.visualStatus.textContent = 'Escribe el nombre del lugar antes de tomar la foto.';
+          p.placeName.focus();
+          return;
+        }
+        if (!p.video.videoWidth || !this._stream) { p.visualStatus.textContent = 'Abre la cámara y espera a ver la habitación.'; return; }
+        this._seatFrame = null;
+        p.invitation.hidden = p.share.hidden = true;
+        const frame = p.snapshot;
+        frame.width = Math.min(800, p.video.videoWidth);
+        frame.height = Math.round(frame.width * p.video.videoHeight / p.video.videoWidth);
+        const ctx = frame.getContext('2d', {alpha:false});
+        ctx.drawImage(p.video, 0, 0, frame.width, frame.height);
+        frame.hidden = false;
+        p.capture.disabled = p.resetSeat.disabled = p.visualMap.disabled = true;
+        p.visualStatus.textContent = 'Reconociendo la habitación…';
+        try {
+          const expectedMap = this._chair?.map ?? this._firstSeatRay?.map ?? (Number(p.visualMap.value) || undefined);
+          const {pose, fx, ox, oy} = await this.locateVisualFrame(frame, expectedMap);
+          if (!this._chair) {
+            const rotation = [0, 1, 2].flatMap(row => [0, 1, 2].map(col => pose['r'+row+col]));
+            if (!rotation.every(Number.isFinite) || !Number.isInteger(pose.map)) throw Error('Immersal no devolvió una posición completa.');
+            this._seatFrame = {pose, fx, ox, oy, name};
+            p.resetSeat.hidden = false;
+            p.visualStatus.textContent = 'Toca el centro del asiento en la foto.';
+            return;
+          }
+          const point = projectCameraVector(cameraVector(this._chair, pose), fx, ox, oy);
+          if (!point || point.x < 0 || point.x >= 1 || point.y < 0 || point.y >= 1) {
+            p.visualStatus.textContent = 'Habitación reconocida. El punto guardado queda fuera del encuadre. Apunta hacia el asiento y vuelve a buscar.'; return;
+          }
+          this.drawSeat(ctx, point.x * frame.width, point.y * frame.height);
+          p.visualStatus.textContent = 'El círculo señala la posición registrada en esta captura.';
+        } catch(error) { p.visualStatus.textContent = error.message; }
+        finally { p.capture.disabled = p.resetSeat.disabled = p.visualMap.disabled = false; }
+      },
+      configuration: {
+        set(value) {
+          this.stopGuide?.();
+          this._configuration = value;
+          this._step = 0;
+          this._position = null;
+          this.renderGuide();
+          return value;
+        },
+        get() { return this._configuration; }
+      },
+      updatePosition(position) {
+        if (!position || !Number.isFinite(position.latitude) || !Number.isFinite(position.longitude)) return;
+        this._position = position;
+        this.renderGuide();
+        this.dispatchEvent(new CustomEvent('place-position', {bubbles:true,composed:true,detail:position}));
+      },
+      renderGuide() {
+        const p = this.parts;
+        if (!p?.title) return;
+        const c = this._configuration || {};
+        const steps = c.route || [];
+        const target = steps[this._step || 0];
+        p.title.textContent = c.label || this.getAttribute('label');
+        p.assignment.textContent = c.assignment || 'Sin lugar asignado';
+        p.instruction.textContent = target?.label || 'Selecciona un lugar desde el proyecto.';
+        p.next.disabled = !target;
+        p.start.disabled = !target;
+        p.next.textContent = (this._step || 0) === steps.length - 1 ? 'Confirmar llegada' : 'Estoy en este punto';
+        const map = c.map || this.getAttribute('map');
+        p.plan.hidden = !map;
+        if (map) p.plan.src = map;
+        p.marker.hidden = !target || !Number.isFinite(target.x) || !Number.isFinite(target.y);
+        if (!p.marker.hidden) {
+          p.marker.style.left = Math.max(0, Math.min(100, target.x)) + '%';
+          p.marker.style.top = Math.max(0, Math.min(100, target.y)) + '%';
+        }
+        p.distance.textContent = '';
+        p.arrow.hidden = true;
+        if (target && this._position && Number.isFinite(target.latitude) && Number.isFinite(target.longitude)) {
+          const rad = Math.PI / 180;
+          const a = this._position.latitude * rad, b = target.latitude * rad;
+          const d = (target.longitude - this._position.longitude) * rad;
+          const h = Math.sin((b-a)/2)**2 + Math.cos(a)*Math.cos(b)*Math.sin(d/2)**2;
+          const meters = 6371000 * 2 * Math.asin(Math.sqrt(Math.min(1,h)));
+          // Both the saved point and the current GPS fix can drift in opposite directions.
+          const radius = Math.max(4, this._position.accuracy || 0) + Math.max(0, target.accuracy || 0);
+          const nearby = this._guideMode === 'outdoor' && meters <= radius;
+          this._readyForCamera = this._parkingPoint && this._chair && meters <= radius + 12;
+          if (nearby) p.distance.textContent = 'Estás en la zona. El GPS no distingue el punto exacto.';
+          else if (this._guideMode === 'outdoor') {
+            const min = Math.max(0, Math.floor((meters - radius) / 5) * 5);
+            const max = Math.ceil((meters + radius) / 5) * 5;
+            p.distance.textContent = min ? 'Aproximadamente ' + min + '–' + max + ' m' : 'A menos de unos ' + max + ' m';
+          } else p.distance.textContent = Math.round(meters) + ' m aprox.';
+          if (!nearby && Number.isFinite(this._heading)) {
+            const bearing = Math.atan2(Math.sin(d)*Math.cos(b), Math.cos(a)*Math.sin(b)-Math.sin(a)*Math.cos(b)*Math.cos(d)) / rad;
+            p.arrow.hidden = false;
+            const angle = bearing - this._heading;
+            this._arrowAngle = Number.isFinite(this._arrowAngle) ?
+              this._arrowAngle + shortestTurn(this._arrowAngle, angle) : angle;
+            p.arrow.style.transform = 'rotate(' + this._arrowAngle + 'deg)';
+          }
+        }
+      },
+      async startGuide() {
+        this.stopGuide();
+        const token = this._run = {};
+        const p = this.parts;
+        const outdoor = this._guideMode === 'outdoor';
+        try {
+          const sensor = window.DeviceOrientationEvent;
+          const orientationPermission = typeof sensor?.requestPermission === 'function' ?
+            sensor.requestPermission().catch(() => 'denied') : Promise.resolve('granted');
+          if (outdoor) this.toggleCamera();
+          const permission = await orientationPermission;
+          if (this._run !== token || !this.isConnected) return;
+          this._orientation = event => {
+            // Relative alpha is not a compass heading. Only use an absolute reference.
+            const heading = Number.isFinite(event.webkitCompassHeading) ? event.webkitCompassHeading :
+              event.absolute && Number.isFinite(event.alpha) ? 360 - event.alpha : null;
+            if (heading === null) return;
+            const angle = heading + (window.screen.orientation?.angle ?? window.orientation ?? 0);
+            this._heading = outdoor && Number.isFinite(this._heading) ?
+              this._heading + .45 * shortestTurn(this._heading, angle) : angle;
+            this.renderGuide();
+          };
+          if (permission === 'granted') {
+            window.addEventListener('deviceorientation', this._orientation);
+            window.addEventListener('deviceorientationabsolute', this._orientation);
+          }
+          if (!navigator.geolocation) throw new Error('Este dispositivo no ofrece ubicación. Usa el plano.');
+          this._onPositionVisibility = () => { if (this.ownerDocument.hidden) this.stopGuide(); };
+          this.ownerDocument.addEventListener('visibilitychange', this._onPositionVisibility);
+          this._watch = navigator.geolocation.watchPosition(position => {
+            if (this._run !== token) return;
+            const {latitude, longitude, accuracy} = position.coords;
+            if (outdoor && accuracy > 35) {
+              this._position = null;
+              this.renderGuide();
+              p.status.textContent = 'GPS impreciso (±' + Math.round(accuracy) + ' m). Prueba a cielo abierto.';
+              return;
+            }
+            this.updatePosition({latitude, longitude, accuracy});
+            if (outdoor && this._readyForCamera) {
+              this.finishWithCamera();
+              return;
+            }
+            const compassHint = permission !== 'granted' ? ' Permite la orientación para mostrar la flecha.' :
+              !Number.isFinite(this._heading) ? ' Esperando brújula.' : '';
+            p.status.textContent = 'Precisión del GPS: ±' + Math.round(accuracy) + ' m.' + compassHint;
+          }, () => {
+            if (this._run !== token) return;
+            this._position = null;
+            this.renderGuide();
+            p.status.textContent = 'No se pudo obtener tu ubicación. Revisa el permiso de ubicación.';
+          }, { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 });
+          p.status.textContent = 'Buscando ubicación y orientación…';
+        } catch (error) { this.stopGuide(); p.status.textContent = error.message; }
+      },
+      stopGuide(keepCamera = false) {
+        this.stopSpatialGuide?.();
+        this.stopVisualGuide?.();
+        this._run = null;
+        if (!keepCamera) this._cameraRequest = null;
+        if (this._watch != null) navigator.geolocation.clearWatch(this._watch);
+        this._watch = null;
+        if (this._onPositionVisibility) this.ownerDocument.removeEventListener('visibilitychange', this._onPositionVisibility);
+        if (this._orientation) {
+          window.removeEventListener('deviceorientation', this._orientation);
+          window.removeEventListener('deviceorientationabsolute', this._orientation);
+        }
+        this._heading = null;
+        this._arrowAngle = null;
+        this._position = null;
+        this._readyForCamera = false;
+        if (!keepCamera) {
+          this._stream?.getTracks().forEach(track => track.stop());
+          this._stream = null;
+          if (this.parts?.video) { this.parts.video.srcObject = null; this.parts.video.hidden = true; this.parts.camera.textContent = 'Abrir cámara'; }
+          if (this._guideMode === 'indoor' && this.parts?.scene) this.parts.scene.hidden = true;
+        }
+        if (this.parts?.status) this.parts.status.textContent = 'Guía detenida. Puedes consultar el plano.';
+        this.renderGuide?.();
+      },
+      async toggleCamera() {
+        if (this._stream) {
+          this.stopVisualGuide?.();
+          this._stream.getTracks().forEach(track => track.stop()); this._stream = null;
+          this.parts.video.hidden = true; this.parts.video.srcObject = null;
+          if (this._guideMode === 'indoor') this.parts.scene.hidden = true;
+          this.parts.camera.textContent = 'Abrir cámara'; return;
+        }
+        const token = this._cameraRequest = {};
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+          if (this._cameraRequest !== token || !this.isConnected) { stream.getTracks().forEach(track => track.stop()); return; }
+          this._stream = stream;
+          this.parts.video.srcObject = stream; this.parts.video.hidden = false;
+          this.parts.scene.hidden = false;
+          await this.parts.video.play(); this.parts.camera.textContent = 'Cerrar cámara';
+        } catch (_) {
+          if (this._cameraRequest !== token) return;
+          this._stream?.getTracks().forEach(track => track.stop());
+          this._stream = null;
+          this.parts.video.hidden = true;
+          const message = 'No se pudo abrir la cámara. Revisa el permiso del navegador.';
+          this.parts.status.textContent = message;
+          if (this._guideMode === 'indoor') this.parts.visualStatus.textContent = message;
+        }
+      },
+      advance() {
+        const route = this._configuration?.route || [];
+        if (!route[this._step || 0]) return;
+        const arrived = (this._step || 0) === route.length - 1;
+        this.dispatchEvent(new CustomEvent(arrived ? 'place-arrival' : 'place-step', { bubbles: true, composed: true, detail: { assignment: this._configuration.assignment, step: this._step || 0, waypoint: route[this._step || 0] } }));
+        this._step = (this._step || 0) + 1;
+        if (arrived) this.stopGuide();
+        this.renderGuide();
+        if (arrived) this.parts.instruction.textContent = 'Llegada confirmada';
+      }
+    });
+  </script>
+  <style>
+    :host{display:block;font-family:inherit;color:var(--place-guide-text,#183832)}
+    *{box-sizing:border-box} [hidden]{display:none!important}
+    article{max-width:560px;margin:auto;background:var(--place-guide-background,#fff);border:1px solid #dce7e3;border-radius:24px;overflow:hidden}
+    header,footer{padding:20px} small{color:var(--place-guide-accent,#005c53);font-weight:700} h2{margin:8px 0;font-size:1.6rem}
+    .scene{position:relative;min-height:220px;background:#edf4f0;display:grid;place-items:center;overflow:hidden}
+    video{position:absolute;width:100%;height:100%;object-fit:cover}.overlay{z-index:1;text-align:center;background:#ffffffe8;border-radius:18px;padding:16px;margin:20px}
+    .live-stage{position:relative;overflow:hidden;border-radius:14px;background:#183832;margin-top:12px}
+    .live-stage video{position:static;display:block;width:100%;height:auto}
+    .live-cue{position:absolute;translate:-50% -50%;pointer-events:none;display:grid;place-items:center;width:34px;height:34px;border:2px solid white;border-radius:50%;color:white;background:#005c53;font-size:20px}
+    .arrow{font-size:64px;line-height:1.2;color:var(--place-guide-accent,#005c53);transition:transform .13s linear}
+    @media(prefers-reduced-motion:reduce){.arrow{transition:none}}
+    .map{position:relative;margin:16px} .map img{width:100%;display:block} .marker{position:absolute;transform:translate(-50%,-50%);background:#005c53;color:white;border:3px solid white;border-radius:50%;width:24px;height:24px}
+    .actions{display:flex;gap:8px;flex-wrap:wrap}button{font:inherit;border:1px solid #b8cec5;background:white;color:inherit;padding:12px 16px;border-radius:12px;cursor:pointer}button.primary{background:var(--place-guide-accent,#005c53);color:white}button:disabled{opacity:.5;cursor:default}button:focus-visible{outline:3px solid #2eaf4a;outline-offset:3px}p{line-height:1.5}footer p{font-size:.85rem}
+  </style>
+  <article>
+    <header part="guideHeader"><small part="title">Tu lugar</small><h2 part="assignment">Sin lugar asignado</h2><slot name="details"></slot></header>
+    <div class="scene" part="scene"><video part="video" muted="muted" playsinline="playsinline" hidden="hidden"></video><div class="overlay" part="gpsOverlay"><div class="arrow" part="arrow" aria-hidden="true" hidden="hidden">↑</div><strong part="instruction"></strong><p part="distance"></p></div></div>
+    <div class="map"><img part="plan" alt="Plano del recinto" hidden="hidden"/><span part="marker" class="marker" role="img" aria-label="Siguiente punto del recorrido" hidden="hidden"></span></div>
+    <footer part="guideFooter"><div class="actions"><button part="start" class="primary" type="button">Guíame</button><button part="camera" type="button">Abrir cámara</button><button part="stop" type="button">Detener</button><button part="next" type="button">Estoy en este punto</button><button part="visualFinish" type="button" hidden="hidden">Ya estoy en la zona · Buscar con cámara</button></div><p part="status" role="status">Consulta tu lugar en el plano o inicia la guía.</p><p>La flecha indica orientación aproximada. Sigue los pasillos y confirma la señalización del lugar.</p></footer>
+    <section part="visual" hidden="hidden" style="padding:20px">
+      <h2 part="visualTitle">Registrar lugar</h2>
+      <p part="hint">Añade el GPS para llegar a la zona y marca el punto exacto tocándolo en dos fotos desde posiciones distintas.</p>
+      <label part="visualMapField" hidden="hidden" style="display:block;margin:12px 0">Mapa para el registro
+        <select part="visualMap"></select>
+      </label>
+      <p part="visualMapStatus" role="status"></p>
+      <label part="placeNameField" style="display:block;margin:12px 0">Nombre del lugar
+        <input part="placeName" type="text" maxlength="100" placeholder="Ej. Mesa junto a la ventana"/>
+      </label>
+      <div part="gpsRegistration">
+        <button part="captureGps" type="button">Capturar GPS aquí</button>
+        <button part="clearGps" type="button" hidden="hidden">Quitar GPS del registro</button>
+        <button part="saveGps" type="button" hidden="hidden">Guardar solo con GPS</button>
+        <p part="gpsStatus" role="status"></p>
+      </div>
+      <button type="button" part="visualCamera">Abrir o cerrar cámara</button>
+      <details><summary>Calibración de cámara</summary><label>Ángulo horizontal en esta orientación (grados) <input part="fieldAngle" type="number" min="25" max="120" value="60"/></label></details>
+      <p>Cada captura se envía a Immersal para reconocer la habitación.</p>
+      <p part="liveNotice" hidden="hidden">La guía envía capturas periódicas a Immersal mientras está activa.</p>
+      <button type="button" part="liveToggle" class="primary" hidden="hidden">Iniciar guía por cámara</button>
+      <button type="button" part="xrStart" class="primary" hidden="hidden">Iniciar seguimiento espacial</button>
+      <button type="button" part="xrTest" hidden="hidden">Probar WebXR básico</button>
+      <div part="xrOverlay" style="position:fixed;inset:0;pointer-events:none;color:white" hidden="hidden">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px;background:#173c35dd"><span part="xrStatus" role="status"></span><button type="button" part="xrStop" style="pointer-events:auto;color:#183832;flex-shrink:0">Salir</button></div>
+        <span part="xrCue" aria-hidden="true" hidden="hidden" style="position:absolute;translate:-50% -50%;pointer-events:none;text-align:center;line-height:34px;width:34px;height:34px;border:2px solid white;border-radius:50%;color:white;background:#005c53;font-size:20px"></span>
+      </div>
+      <button type="button" part="capture">Capturar primera vista</button>
+      <button type="button" part="resetSeat" hidden="hidden">Empezar de nuevo</button>
+      <button type="button" part="saveInvitation" hidden="hidden">Guardar en mi lista</button>
+      <p part="visualStatus" role="status"></p>
+      <div part="liveStage" class="live-stage" hidden="hidden">
+        <video part="liveVideo" muted="muted" playsinline="playsinline"></video>
+        <span part="liveCue" class="live-cue" aria-hidden="true" hidden="hidden"></span>
+      </div>
+      <canvas part="snapshot" hidden="hidden" style="width:100%"></canvas>
+      <input part="invitation" aria-label="Enlace del lugar" readonly="readonly" hidden="hidden"/>
+      <button type="button" part="share" hidden="hidden">Copiar enlace del lugar</button>
+      <section part="savedVisual" hidden="hidden">
+        <h3>Lugares guardados</h3>
+        <ul part="savedList"></ul>
+        <p part="savedStatus" role="status"></p>
+        <div part="sharedControls" hidden="hidden">
+          <button type="button" part="shareList">Compartir lista entre celulares</button>
+          <button type="button" part="refreshList" hidden="hidden">Actualizar lista</button>
+          <button type="button" part="importLocal" hidden="hidden">Añadir lugares de este celular</button>
+          <details>
+            <summary>Recuperar lugar desde un enlace</summary>
+            <label>Enlace del lugar <input part="recoverLink" type="url" inputmode="url"/></label>
+            <button type="button" part="recoverPlace">Añadir lugar</button>
+          </details>
+          <p part="syncStatus" role="status"></p>
+        </div>
+        <input part="savedLink" aria-label="Enlace del lugar guardado" readonly="readonly" hidden="hidden"/>
+      </section>
+    </section>
+  </article>
+</template>

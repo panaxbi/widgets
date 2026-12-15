@@ -16,6 +16,8 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 	</xsl:attribute-set>
 
 	<xsl:template match="/" priority="-1">
+		<link rel="stylesheet" href="/widgets/shell/main-fullscreen.css"/>
+		<script src="/widgets/shell/main-fullscreen.js" defer="defer"></script>
 		<script src="sidebar-availability.js"/>
 		<script src="shell.js?v=261113"/>
 		<xsl:apply-templates mode="shell:widget"/>
@@ -23,6 +25,7 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 
 	<xsl:template match="*|@*" mode="shell:widget">
 		<section id="shell" xsl:use-attribute-sets="shell:root" xo-silence="@aria-* @data-bs-*">
+			<link rel="stylesheet" href="/widgets/shell/layout.css?v=261209_2"/>
 			<style>
 				<![CDATA[
 			@media print {
@@ -53,30 +56,11 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 			</style>
 			<style>
 				<![CDATA[
-				body {
-					overflow-y: hidden;
-				}
-				
-				#shell {
-				    display: flex;
-                    flex-direction: column;
-                    height: 100vh !important;
-	            }
-				
-				#shell > main { 
-					/*padding-bottom: var(--padding-bottom, var(--footer-height));*/
-					overflow-y: scroll;
-					width: 100vw;
-					flex: 1;
-					
-				}
-				
 				#shell > header h1 {
 					color: var(--color-title-header);
 					margin-bottom: 0;
 					margin-left: 1.5rem;
 					text-align: center;
-                    position: fixed;
 				}
 				
 				#shell > footer {
@@ -147,7 +131,7 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 				]]>
 			</style>
 			<xsl:apply-templates mode="shell:nav-title" select="."/>
-			<nav class="navbar navbar-expand navbar-light" style="padding:.6rem 1.25rem; position: sticky;">
+			<nav class="navbar navbar-expand navbar-light" style="padding:.6rem 1.25rem;">
 				<xsl:if test="$shell:navigation"><button type="button" class="menu_toggle" disabled="disabled" aria-disabled="true" aria-label="{$shell:navigation-label}" aria-controls="sitemap" aria-expanded="false" data-unavailable-label="{$shell:navigation-unavailable-label}" title="{$shell:navigation-unavailable-label}" style="font-size:30px; margin-right: .5rem;" onclick="toggleSidebar()">
 					&#9776;
 				</button></xsl:if>
@@ -161,6 +145,9 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 					<div class="anteanter_section search"></div>
 					<xsl:if test="$shell:navigation"><xsl:apply-templates select="." mode="shell:menu"/></xsl:if>
 				</div>
+				<button type="button" data-shell-fullscreen="" aria-label="Pantalla completa" title="Pantalla completa" aria-description="Sal con Esc o Atrás en el navegador.">
+					<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg>
+				</button>
 			</nav>
 			<xsl:apply-templates select="." mode="shell:page-menu"/>
 			<main>

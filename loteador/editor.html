@@ -11,8 +11,8 @@
    <meta name="viewport" content="width=device-width, initial-scale=1">
    <title>Loteador</title>
    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.2.0-beta1/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-0evHe/X+R7YkIZDRvuzKMRqM+OrBnVFBL6DOitfPri4tjfHxaWutUpFmBp4vmVor" crossorigin="anonymous">
-   <script src="editor.js?v=10" defer></script>
-   <link rel="stylesheet" href="editor.css?v=6">
+   <script src="editor.js?v=11" defer></script>
+   <link rel="stylesheet" href="editor.css?v=7">
 </head>
 
 <body>
@@ -311,6 +311,15 @@
    </div>
    </main>
 
+   <dialog id="drive-dialog" class="rounded border shadow p-3" aria-labelledby="drive-title">
+      <div class="d-flex align-items-center justify-content-between gap-3">
+         <h5 id="drive-title" class="mb-0 text-break"></h5>
+         <button type="button" class="btn-close" aria-label="Cerrar" onclick="this.closest('dialog').close()"></button>
+      </div>
+      <p id="drive-account" class="text-muted small text-break mt-1"></p>
+      <div id="drive-content"></div>
+      <p id="drive-error" role="alert" class="text-danger small mt-2"></p>
+   </dialog>
    <dialog id="project-dialog" class="rounded border shadow p-3" aria-labelledby="project-title">
       <div class="d-flex align-items-center justify-content-between gap-3 mb-3">
          <h5 class="mb-0 text-break" id="project-title"></h5>

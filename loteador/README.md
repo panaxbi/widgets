@@ -75,3 +75,23 @@ La fuente del componente está en widgets/loteador.xhtml y widgets/loteador/. El
 San Leonel sirve directamente los archivos compartidos. Para un sitio con publicación estática, el Cotizador usa scripts/sync_loteador.py para generar la copia que se publica. Ejecuta python scripts/sync_loteador.py --source RUTA_A_WIDGETS desde el Cotizador. El script registra los cuatro archivos distribuidos en widget.lock.json. Ejecuta python scripts/sync_loteador.py --check antes de publicar para detectar cambios fuera de esa versión. También puedes pasar --source al verificar para comprobar la copia frente a un checkout concreto.
 
 Para liberar una versión en varios sitios, usa el mismo checkout de widgets fijado a un commit o una etiqueta y distribuye juntos la plantilla, el HTML, el CSS y el JavaScript. La configuración de cada sitio y sus extensiones se mantienen fuera de esos cuatro archivos.
+
+## Google Drive personal
+
+Activa el proveedor en la configuración de la instancia o en el componente.
+
+~~~xml
+<px-loteador config="/sanleonel/loteador.config.json"
+  storage="google-drive" google-client-id="ID_WEB.apps.googleusercontent.com"
+  drive-folder="Loteador" autosave="true" sharing="true" />
+~~~
+
+El JSON equivalente usa storage, googleClientId, driveFolder, autosave y sharing. Los atributos explícitos tienen prioridad. Sin storage="google-drive" se conserva el comportamiento anterior. La configuración del sitio puede incluir googlePickerKey si usa una clave de navegador restringida al selector. Habilita Google Drive API y Google Picker API en el mismo proyecto del cliente OAuth web. Registra los orígenes HTTPS exactos en JavaScript, sin rutas. El cliente pide solo drive.file mediante Google Identity Services. No se instala un secreto de cliente ni se guardan tokens en el navegador. Desconectar descarta el token de la sesión. Para retirar el consentimiento usa la configuración de la cuenta de Google.
+
+Archivo → Guardar en Google Drive guarda la primera copia con nombre y después actualiza la aportación de la cuenta conectada. Nuevo proyecto crea un mapa vacío. Guardar como crea una copia independiente de tus elementos. Proyectos recientes muestra hasta ocho archivos autorizados por fecha de modificación. Para abrir una invitación nueva, usa Abrir desde Google Drive → Buscar compartidos en Drive y selecciona el archivo principal y los archivos de aportaciones de la misma carpeta. Si se agregaron colaboradores, repite la selección para autorizar sus archivos.
+
+Cada proyecto usa una carpeta privada dentro de Loteador. Compartir invita por correo a leer esa carpeta completa. No coloques archivos ajenos al proyecto en ella. Los editores reciben permiso de escritura en una aportación individual. El widget dibuja las demás aportaciones como capas de consulta, separadas de la edición. Drive conserva la propiedad de todos los archivos en la cuenta creadora. El propietario conserva control sobre ellos fuera del editor. Retirar acceso elimina la escritura directa y la lectura de la carpeta, conservando el contenido aportado. Permisos otorgados por separado en Drive y copias descargadas quedan fuera de ese proceso.
+
+El autoguardado revisa cada 15 segundos si hay cambios en un proyecto de Drive editable y guarda un borrador local por usuario y archivo. Al volver a abrir ese proyecto se ofrece recuperar el borrador. Guardar en Google Drive es una acción explícita. Antes de escribir se comprueba la versión remota. Si cambió, guarda una copia con otro nombre y abre la última versión. Esta comprobación no es una transacción entre dos escrituras simultáneas. No hay edición colaborativa en tiempo real. Cerrar proyecto de Drive vuelve al mapa inicial del sitio. Las opciones del servidor Panax se mantienen separadas cuando hay serverUrl.
+
+Prueba de interfaz con datos simulados en Edge y playwright-core desde widgets. Configura LOTEADOR_BASE con la URL HTTPS del sitio de prueba y LOTEADOR_CONFIG con la ruta local al JSON con clave de Maps. Ejecuta node tests/loteador-drive.cjs. Las peticiones de identidad y Drive se interceptan en un perfil de prueba, sin invitaciones reales.

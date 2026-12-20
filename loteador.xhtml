@@ -1,4 +1,4 @@
-<template shadowrootmode="open" config="" label="Loteador" editor="/widgets/loteador/editor.html" center="" lat="" lng="" zoom="" map-zoom="true" lot-dimensions="true" lot-zoom="true" drawing-shortcuts="true" center-polygon="true" polygon-label-zoom="true" duplicate-polygon="true">
+<template shadowrootmode="open" config="" storage="" google-client-id="" drive-folder="" autosave="" sharing="" label="Loteador" editor="/widgets/loteador/editor.html" center="" lat="" lng="" zoom="" map-zoom="true" lot-dimensions="true" lot-zoom="true" drawing-shortcuts="true" center-polygon="true" polygon-label-zoom="true" duplicate-polygon="true">
   <style>
     :host {
       display: block;
@@ -22,7 +22,7 @@
         const config = self.getAttribute('config');
         if (config) url.searchParams.set('config', config);
 
-        for (const name of ['center', 'lat', 'lng', 'zoom']) {
+        for (const name of ['center', 'lat', 'lng', 'zoom', 'storage', 'google-client-id', 'drive-folder', 'autosave', 'sharing']) {
           const value = self.getAttribute(name);
           if (value) url.searchParams.set(name, value);
         }

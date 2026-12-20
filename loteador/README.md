@@ -26,7 +26,7 @@ Al montar <px-loteador>, estos atributos admiten los valores true y false. Cada 
 | lot-dimensions | Dibujo, superficie, perímetro y medidas por lado en la tarjeta de selección. |
 | lot-zoom | Zoom del dibujo dentro de la tarjeta. Se puede arrastrar el dibujo al ampliarlo. Requiere lot-dimensions. |
 | drawing-shortcuts | Deshacer o rehacer al trazar o desplazar el polígono completo. Ctrl+Z deshace y Ctrl+Y o Ctrl+Mayús+Z rehace. |
-| center-polygon | Botón Centrar polígono en la tarjeta de selección. |
+| center-polygon | Muestra Centrar polígono o Centrar marcador en la tarjeta de selección. Los marcadores se acercan hasta zoom 19 si la vista está más alejada. |
 | polygon-label-zoom | Selecciona y encuadra el polígono al pulsar su etiqueta en el mapa. |
 | duplicate-polygon | Permite duplicar el polígono seleccionado en su capa. |
 
@@ -36,7 +36,29 @@ Al montar <px-loteador>, estos atributos admiten los valores true y false. Cada 
   lot-dimensions="true" lot-zoom="true" drawing-shortcuts="false" />
 ```
 
-El editor entiende las capas de puntos y polígonos de San Leonel, incluidas las etiquetas, los estilos y los enlaces entre dispositivos. Sin `sharedApi`, **Guardar** conserva el mapa en el navegador. Para persistencia compartida, `sharedApi` debe ser una URL HTTPS del mismo sitio que implemente el intercambio de revisiones de `mapa.asp` y su autenticación. La clave de edición compartida se introduce en la interfaz y se conserva en la sesión de la pestaña. **Guardar en este navegador** guarda un borrador sin clave ni conexión a la API. El borrador se recupera al recargar y conserva la revisión compartida desde la que se editó.
+## Archivo, proyectos y selección
+
+**Archivo** permite guardar y cargar una copia en el navegador y descargar o recuperar JSON. La copia local se identifica con `storageName` y el proyecto abierto. Si varias personas comparten el mismo perfil del navegador, también comparten el almacenamiento local. Los permisos de Google corresponden al servidor.
+
+Con un servidor de proyectos, cada sitio define en su propio archivo de configuración la dirección HTTPS del servicio y el proyecto inicial. Ejemplo para San Leonel:
+
+```json
+{
+  "storageName": "sanleonel",
+  "serverUrl": "https://cotizador.panax.it.com/loteador/",
+  "serverProject": "sanleonel"
+}
+```
+
+El widget abre `bridge?project=...` en el origen configurado para que Google valide al usuario allí. El servidor debe autorizar el origen exacto del editor y validar cada operación con la sesión. El editor comprueba origen, ventana e identificador de la respuesta. Cada integración requiere que su servidor implemente el mismo puente. Si se omite `serverProject`, el editor usa `storageName`. La opción `serverUrl` tiene prioridad sobre la API anterior `sharedApi`.
+
+En **Archivo → Nuevo proyecto** se crea un proyecto vacío. **Compartir** autoriza una cuenta de Google por correo o revoca su acceso. El invitado entra desde el mismo sitio y elige **Archivo → Abrir proyecto**. Cada miembro guarda únicamente sus capas y enlaces. Las figuras de otros miembros son de consulta y se actualizan al cargar el proyecto. El servidor comprueba la revisión para impedir que otra pestaña sobrescriba una edición más reciente.
+
+En **Selección**, *Seleccionar todo* incluye las capas propias ocultas. También se puede elegir la capa activa, los elementos visibles o un tipo de elemento visible. Arrastrar con el botón derecho selecciona los marcadores y los polígonos propios visibles completamente contenidos en el rectángulo. Un clic derecho sobre una figura la añade o quita de la selección. En el mapa libre, un clic derecho inicia o termina un trazo. **Trazar** admite clics izquierdos o toques. Durante el trazo, el clic derecho sobre un vértice lo elimina.
+
+## Compatibilidad con mapas anteriores
+
+El editor entiende las capas de puntos y polígonos de San Leonel, incluidas las etiquetas, los estilos y los enlaces entre dispositivos. Sin `serverUrl` ni `sharedApi`, **Guardar** conserva el mapa en el navegador. Para persistencia compartida, `sharedApi` debe ser una URL HTTPS del mismo sitio que implemente el intercambio de revisiones de `mapa.asp` y su autenticación. La clave de edición compartida se introduce en la interfaz y se conserva en la sesión de la pestaña. **Guardar en este navegador** guarda un borrador sin clave ni conexión a la API. El borrador se recupera al recargar y conserva la revisión compartida desde la que se editó.
 
 El editor independiente está en `/widgets/loteador/editor.html?config=/ruta/loteador.config.json`. Para mostrarlo a toda altura en un contenedor, establece `--loteador-height` en el componente. El loteador residencial existente de Neibora sigue leyendo su fuente XOver y no requiere cambios para usar este editor en otra vista.
 

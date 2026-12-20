@@ -10,7 +10,7 @@ async function loadLoteador() {
 	 const configPath = new URLSearchParams(location.search).get('config');
 	 if (!configPath) throw new Error('Indica la configuración de este loteador.');
 	 const configUrl = sameOriginUrl(configPath);
-	 const response = await fetch(configUrl);
+	 const response = await fetch(configUrl, { cache: 'no-store' });
 	 if (!response.ok) throw new Error('No se pudo cargar la configuración del loteador.');
 	 const settings = await response.json();
 	 if (settings.projectMode) {
@@ -42,14 +42,32 @@ function mountLoteador(settings, backend) {
 	let storesRepoLoad;
 	let savedMapRevision = 0;
 	let savingMap = false;
+	let noticeTimer;
 	let savedGeometry;
 	let drawingWithButton = false;
 	const dataBase = sameOriginUrl(settings.dataBase || './');
 	const projectLayer = settings.projectLayer || 'trazado';
-	const sharedApi = settings.sharedApi ? sameOriginUrl(settings.sharedApi) : null;
+	const serverBase = settings.serverUrl ? new URL(settings.serverUrl) : null;
+	const sharedApi = !serverBase && settings.sharedApi ? sameOriginUrl(settings.sharedApi) : null;
 	const usesSharedMap = !!sharedApi && location.protocol === 'https:';
 	const storageName = settings.storageName || 'panax';
 	const storagePrefix = storageName + ':loteador:';
+	if (serverBase && (serverBase.protocol !== 'https:' || serverBase.username || serverBase.password || serverBase.search || serverBase.hash)) {
+		 throw new Error('Usa una dirección HTTPS de servidor sin credenciales ni parámetros.');
+	}
+	if (serverBase && !serverBase.pathname.endsWith('/')) serverBase.pathname += '/';
+	const projectRoot = settings.serverProject || storageName;
+	let serverProject = projectRoot;
+	let projectName = settings.label || 'Loteador';
+	const sharedShapes = [];
+	let serverRevision = 0;
+	let serverOwner = null;
+
+	function restoreServerRevision(snapshot) {
+		 const matched = serverBase && snapshot?.serverUrl === serverBase.href && snapshot.serverProject === serverProject;
+		 serverRevision = matched ? snapshot.serverRevision ?? 0 : 0;
+		 serverOwner = matched ? snapshot.serverOwner : null;
+	}
 	const sharedMapKeyName = storagePrefix + 'shared-key';
 	const openServerCopyFlag = storagePrefix + 'open-server-copy';
 	let sharedMapKey = usesSharedMap ? sessionStorage.getItem(sharedMapKeyName) : null;
@@ -190,7 +208,8 @@ function mountLoteador(settings, backend) {
 			 map.setZoom(saved.view.zoom);
 		 }
 		 // A local draft keeps the server revision it was edited from, even across sessions.
-		 const useLocalDraft = usesSharedMap && saved?.pendingPublish && !sessionStorage.getItem(openServerCopyFlag);
+		 const openLegacy = sessionStorage.getItem(openServerCopyFlag);
+		 const useLocalDraft = usesSharedMap && saved?.pendingPublish && !openLegacy;
 		 if (useLocalDraft) {
 				sharedMapRevision = saved.baseSharedRevision ?? null;
 				setMapStatus('Copia local cargada. Tus cambios quedan guardados en este navegador.');
@@ -207,6 +226,12 @@ function mountLoteador(settings, backend) {
 				}
 		 }
 
+		 sessionStorage.removeItem(openServerCopyFlag);
+		 restoreServerRevision(saved);
+		 await mountSnapshot(saved);
+	}
+
+	async function mountSnapshot(saved) {
 		 let config = saved?.config;
 		 if (saved) {
 				currentStore = saved.currentStore;
@@ -219,7 +244,7 @@ function mountLoteador(settings, backend) {
 		 }
 
 		 // Si existe un stores.json válido, construir las capas dinámicamente
-		 if (config && config.constructor === {}.constructor) {
+		 if (config && typeof config === 'object' && !Array.isArray(config)) {
 				const newStores = Object.create(null);
 				for (const name in config) {
 					 const def = config[name] || {};
@@ -245,7 +270,6 @@ function mountLoteador(settings, backend) {
 		 }
 
 		 storesRepoLoaded = true;
-		 if (saved && !usesSharedMap) setMapStatus('Mapa guardado en este navegador.');
 
 		 // Refrescar UI dependiente de stores
 		 if (typeof renderLayersList === 'function') renderLayersList();
@@ -316,7 +340,8 @@ function mountLoteador(settings, backend) {
 					 const db = open.result;
 					 const tx = db.transaction('mapas', snapshot ? 'readwrite' : 'readonly');
 					 const store = tx.objectStore('mapas');
-					 const read = store.get('mapa-actual');
+					 const key = serverProject === projectRoot ? 'mapa-actual' : serverBase.href + ':' + serverProject;
+					 const read = store.get(key);
 					 let result;
 					 let conflict = false;
 					 tx.oncomplete = () => {
@@ -342,13 +367,405 @@ function mountLoteador(settings, backend) {
 								 return;
 							}
 							result = { ...snapshot, revision: savedMapRevision + 1 };
-							store.put(result, 'mapa-actual');
+							store.put(result, key);
 					 };
 				};
 		 });
 	}
 
+	function initProjects() {
+		 if (!serverBase) return;
+		 document.querySelectorAll('[data-project-action]').forEach(item => { item.hidden = false; });
+		 const dialog = document.getElementById('project-dialog');
+		 const title = document.getElementById('project-title');
+		 const list = document.getElementById('project-list');
+		 const form = document.getElementById('project-form');
+		 const field = document.getElementById('project-value');
+		 const error = document.getElementById('project-error');
+		 const submit = form.querySelector('button');
+		 let mode;
+
+		 function show(action, heading) {
+			 mode = action;
+			 title.textContent = heading;
+			 list.replaceChildren();
+			 error.textContent = '';
+			 form.hidden = action === 'list';
+			 document.getElementById('sharing-help').hidden = action !== 'invite';
+			 field.value = '';
+			 field.type = action === 'invite' ? 'email' : 'text';
+			 field.maxLength = action === 'invite' ? 254 : 100;
+			 document.getElementById('project-label').textContent = action === 'invite' ? 'Correo de Google' : 'Nombre del proyecto';
+			 submit.textContent = action === 'invite' ? 'Autorizar' : 'Crear';
+			 dialog.showModal();
+		 }
+
+		 function row(label, command, handler) {
+			 const item = document.createElement('li');
+			 item.className = 'list-group-item d-flex align-items-center gap-2 justify-content-between text-break';
+			 item.append(label);
+			 if (command) {
+				 const button = document.createElement('button');
+				 button.className = 'btn btn-outline-primary btn-sm flex-shrink-0';
+				 button.textContent = command;
+				 button.onclick = handler;
+				 item.append(button);
+			 }
+			 list.append(item);
+		 }
+
+		 function renderMembers(result) {
+			 list.replaceChildren();
+			 for (const member of result.querySelectorAll('member')) {
+				 const email = member.getAttribute('email');
+				 if (member.getAttribute('owner') === '1') row(email + ' · Propietario');
+				 else row(email + (member.getAttribute('status') === 'pending' ? ' · Pendiente' : ''), 'Retirar acceso', () => {
+					 if (confirm('¿Retirar el acceso de ' + email + '?')) manage('revoke', { email });
+				 });
+			 }
+		 }
+
+		 async function manage(action, extra = {}) {
+			 if (savingMap || !storesRepoLoaded || drawingOrigin || networkLinkDraft) {
+				 setMapStatus('Termina la operación actual antes de cambiar de proyecto.');
+				 return;
+			 }
+			 savingMap = true;
+			 error.textContent = '';
+			 dialog.inert = true;
+			 try {
+				 const payload = { action, map: action === 'list' || action === 'create' ? projectRoot : serverProject, ...extra };
+				 const { result, owner } = await serverRequest(payload);
+				 if (action === 'list') {
+					 if (result.localName !== 'projects') throw new Error('No se recibió la lista de proyectos.');
+					 show('list', 'Abrir proyecto');
+					 for (const project of result.querySelectorAll('project')) {
+						 const name = project.getAttribute('name');
+						 const id = project.getAttribute('id');
+						 row(name + (project.getAttribute('owner') === '1' ? ' · Propietario' : ' · Compartido'), 'Abrir', async () => {
+							 if (savingMap) return;
+							 try {
+								 if (await exchangeMap('load', id, name, true)) dialog.close();
+							 } catch (err) {
+								 error.textContent = err.message;
+							 }
+						 });
+					 }
+					 if (!list.childElementCount) row('Aún no tienes proyectos.');
+				 } else if (action === 'create') {
+					 if (result.localName !== 'project' || !result.getAttribute('id')) throw new Error('No se confirmó la creación.');
+					 await replaceMap(emptyMap(), true);
+					 activateProject(result.getAttribute('id'), result.getAttribute('name') || extra.name);
+					 serverOwner = owner;
+					 serverRevision = 0;
+					 sharedMapRevision = null;
+					 dialog.close();
+					 setMapStatus('Proyecto creado.');
+				 } else {
+					 if (result.localName !== 'members') throw new Error('No se recibieron los permisos del proyecto.');
+					 if (action === 'members') show('invite', 'Compartir · ' + projectName);
+					 renderMembers(result);
+					 field.value = '';
+				 }
+			 } catch (err) {
+				 if (dialog.open) error.textContent = err.message;
+				 else setMapStatus(err.message, true);
+			 } finally {
+				 dialog.inert = false;
+				 savingMap = false;
+			 }
+		 }
+
+		 document.getElementById('project-new').onclick = () => {
+			 if (savingMap || drawingOrigin || networkLinkDraft || !storesRepoLoaded) {
+				 setMapStatus('Termina la operación actual antes de crear un proyecto.');
+				 return;
+			 }
+			 if (hasUnsavedChanges() && !confirm('¿Descartar los cambios sin guardar y comenzar un proyecto vacío?')) return;
+			 show('create', 'Nuevo proyecto');
+		 };
+		 document.getElementById('project-open').onclick = () => manage('list');
+		 document.getElementById('project-share').onclick = () => manage('members');
+		 dialog.oncancel = event => { if (savingMap) event.preventDefault(); };
+		 form.onsubmit = event => {
+			 event.preventDefault();
+			 if (!field.value.trim()) return;
+			 manage(mode, mode === 'create' ? { name: field.value.trim() } : { email: field.value.trim().toLowerCase() });
+		 };
+	}
+
+	function activateProject(id, name) {
+		 if (serverProject !== id) savedMapRevision = 0;
+		 serverProject = id;
+		 projectName = name;
+		 document.getElementById('loteador-title').textContent = name;
+		 document.getElementById('loteador-title').title = name;
+	}
+
+	function emptyMap() {
+		 return {
+			 currentStore: projectLayer,
+			 config: { [projectLayer]: { type: 'polygon', visible: true } },
+			 layers: { [projectLayer]: [] }
+		 };
+	}
+
+	function decodeMap(encoded) {
+		 const bytes = Uint8Array.from(atob(encoded.trim()), char => char.charCodeAt(0));
+		 return JSON.parse(new TextDecoder().decode(bytes));
+	}
+
+	// Las figuras ajenas quedan fuera de las capas que se editan y se guardan.
+	function showSharedShapes(snapshots) {
+		 for (const shape of sharedShapes) shape.setMap(null);
+		 sharedShapes.length = 0;
+		 for (const snapshot of snapshots) {
+			 for (const [name, layer] of Object.entries(snapshot.layers)) {
+				 const definition = snapshot.config[name];
+				 if (!definition?.visible) continue;
+				 for (const item of layer) {
+					 const options = { map, clickable: false, draggable: false, editable: false, zIndex: -1 };
+					 if (definition.type === 'marker') {
+						 const marker = new maps.Marker({ ...options, position: item.point || item.position || item.coord || item, title: item.label || '' });
+						 setMarkerStyle(marker, item.markerStyle || 'default', item.markerColors);
+						 sharedShapes.push(marker);
+					 } else {
+						 const paths = item.coord || item.coordinates || item;
+						 sharedShapes.push(new maps.Polygon({
+							 ...options, paths, strokeWeight: 2, strokeOpacity: .9, fillOpacity: .25,
+							 fillColor: normalizePolygonColor(item.fillColor) || '#6559a4',
+							 strokeColor: normalizePolygonColor(item.strokeColor) || '#514489'
+						 }));
+					 }
+				 }
+			 }
+		 }
+	}
+
+	async function serverRequest(payload) {
+		 const { owner, status, body } = await requestThroughBridge(payload);
+		 if (status === 401 || status === 403) {
+			 showSharedShapes([]);
+			 throw new Error('Tu cuenta no tiene permiso para esta operación.');
+		 }
+		 if (status === 400) throw new Error('Verifica los datos ingresados.');
+		 if (status !== 200) throw mapServerError(status);
+		 const result = new DOMParser().parseFromString(body, 'application/xml').documentElement;
+		 if (result.getAttribute('status') === 'conflict') throw mapServerError(409);
+		 return { owner, result };
+	}
+
+
+	function initFileMenu() {
+		 initProjects();
+		 function ready() {
+			 if (savingMap || !storesRepoLoaded) {
+				 setMapStatus('Espera a que termine la operación actual.');
+				 return false;
+			 }
+			 if (drawingOrigin || networkLinkDraft) {
+				 setMapStatus('Termina o cancela el trazado o la conexión primero.');
+				 return false;
+			 }
+			 return true;
+		 }
+
+		 document.getElementById('save-local').onclick = () => {
+			 if (ready()) saveStores(true);
+		 };
+		 document.getElementById('load-local').onclick = async () => {
+			 if (!ready()) return;
+			 try {
+				 const local = await browserMapSnapshot();
+				 if (!local) return setMapStatus('Todavía no hay un mapa guardado en este navegador.');
+				 if (!ready() || !(await replaceMap(local))) return;
+				 savedMapRevision = local.revision;
+				 sharedMapRevision = local.baseSharedRevision ?? null;
+				 restoreServerRevision(local);
+				 sessionStorage.removeItem(openServerCopyFlag);
+				 setMapStatus('Mapa cargado desde este navegador.');
+			 } catch (err) {
+				 setMapStatus(err.message, true);
+			 }
+		 };
+		 for (const operation of ['load', 'save']) {
+			 const button = document.getElementById(operation + '-server');
+			 button.disabled = !serverBase && !usesSharedMap;
+			 if (button.disabled) button.title = 'Falta configurar el servidor del mapa.';
+			 button.onclick = () => {
+				 if (!ready()) return;
+				 if (!serverBase) {
+					 if (operation === 'save') saveStores();
+					 else if (!hasUnsavedChanges() || confirm('¿Descartar los cambios sin guardar?')) showSharedMapAccess('open');
+					 return;
+				 }
+				 exchangeMap(operation).catch(error => setMapStatus(error.message, true));
+			 };
+		 }
+		 if (serverBase) {
+			 for (const button of document.querySelectorAll('[data-save-map]')) {
+				 button.textContent = 'Guardar en el servidor';
+				 button.onclick = () => document.getElementById('save-server').click();
+			 }
+		 }
+	}
+
+	async function replaceMap(snapshot, confirmed = false) {
+		 const names = Object.keys(snapshot?.config || {});
+		 const validPoint = point => Number.isFinite(point?.lat) && Number.isFinite(point?.lng);
+		 for (const name of names) {
+			 const layer = snapshot.layers?.[name];
+			 if (!Array.isArray(layer)) throw new Error('Faltan los datos de la capa ' + name);
+			 for (const item of layer) {
+				 const points = snapshot.config[name]?.type === 'marker'
+					 ? [item?.point || item?.position || item?.coord || item]
+					 : item?.coord || item?.coordinates || item;
+				 if (!Array.isArray(points) || !points.length || !points.every(validPoint)) {
+					 throw new Error('Coordenadas incorrectas en la capa ' + name);
+				 }
+			 }
+		 }
+		 if (!names.includes(snapshot?.currentStore) || names.some(name =>
+			 !['marker', 'polygon'].includes(snapshot.config[name]?.type) || !Array.isArray(snapshot.layers?.[name]))) {
+			 throw new Error('La copia del mapa está incompleta.');
+		 }
+		 if ((drawingOrigin || networkLinkDraft) || (!confirmed && hasUnsavedChangesForLoad() && !confirm('¿Descartar los cambios sin guardar y cargar el mapa?'))) return false;
+		 clearDrawingDraft();
+		 clearSelection();
+		 for (const store of Object.values(stores)) {
+			 for (const shape of store.layer) {
+				 shape.setMap(null);
+				 shape.labelMarker?.setMap(null);
+			 }
+		 }
+		 for (const link of networkLinks) link.line?.setMap(null);
+		 networkLinks.length = 0;
+		 networkMarkers.clear();
+		 showSharedShapes([]);
+		 await mountSnapshot(snapshot);
+		 refreshStoreVisibility();
+		 if ((settings.projectMode || serverBase) && snapshot.view) {
+			 map.setCenter({ lat: snapshot.view.lat, lng: snapshot.view.lng });
+			 map.setZoom(snapshot.view.zoom);
+		 }
+		 savedGeometry = JSON.stringify(captureMapSnapshot());
+		 return true;
+	}
+
+	function encodeText(value) {
+		 const bytes = new TextEncoder().encode(value);
+		 let binary = '';
+		 for (let offset = 0; offset < bytes.length; offset += 32768) {
+			 binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+		 }
+		 return btoa(binary);
+	}
+
+	function requestThroughBridge(payload) {
+		 const bridge = new URL('bridge', serverBase);
+		 bridge.searchParams.set('project', projectRoot);
+		 const popup = window.open(bridge.href, '_blank', 'popup,width=560,height=720');
+		 if (!popup) throw new Error('Permite la ventana de inicio de sesión para continuar.');
+		 setMapStatus('Conectando con el servidor mediante Google…');
+		 const id = crypto.randomUUID();
+		 return new Promise((resolve, reject) => {
+			 let owner;
+			 const timeout = setTimeout(() => finish(new Error('Se agotó el tiempo de conexión al servidor.')), 180000);
+			 const closed = setInterval(() => {
+				 if (popup.closed) finish(new Error('Se cerró la ventana del servidor.'));
+			 }, 500);
+
+			 function finish(error, result) {
+				 clearTimeout(timeout);
+				 clearInterval(closed);
+				 window.removeEventListener('message', receive);
+				 popup.close();
+				 if (error) reject(error);
+				 else resolve(result);
+			 }
+
+			 function receive(event) {
+				 if (event.origin !== bridge.origin || event.source !== popup) return;
+				 const message = event.data;
+				 if (message?.type === 'px-loteador:ready' && !owner) {
+					 if (message.project !== projectRoot || !message.user) {
+						 finish(new Error('Verifica el proyecto y la cuenta del servidor.'));
+						 return;
+					 }
+					 owner = message.user;
+					 if (['save', 'invite', 'revoke'].includes(payload.action) && serverOwner && owner !== serverOwner) {
+						 finish(new Error('La cuenta cambió. Carga tu mapa antes de guardar.'));
+						 return;
+					 }
+					 popup.postMessage({ type: 'px-loteador:request', id, payload }, bridge.origin);
+				 } else if (message?.type === 'px-loteador:result' && owner && message.id === id) {
+					 finish(null, { owner, status: message.status, body: message.body });
+				 }
+			 }
+			 window.addEventListener('message', receive);
+		 });
+	}
+
+	async function exchangeMap(action, id = serverProject, name = projectName, openingProject = false) {
+		 const payload = { action, map: id };
+		 let snapshot;
+		 if (action === 'save') {
+			 if (last_selection) applyPolygonLabel();
+			 snapshot = snapshotForSave();
+			 payload.revision = serverRevision;
+			 const json = JSON.stringify(snapshot);
+			 if (new Blob([json]).size > 8 * 1024 * 1024) throw mapServerError(413);
+			 payload.data = encodeText(json);
+		 }
+		 savingMap = true;
+		 try {
+			 const { owner, result } = await serverRequest(payload);
+			 const revision = Number(result.getAttribute('revision'));
+			 if (result.localName !== 'map' || result.getAttribute('status') !== 'ok' || !result.hasAttribute('revision')
+				 || !Number.isSafeInteger(revision) || revision < 0 || (snapshot && revision !== serverRevision + 1)) {
+				 throw new Error('El servidor no confirmó la operación.');
+			 }
+			 if (snapshot) {
+				 const { currentStore, config, layers } = snapshot;
+				 savedGeometry = JSON.stringify({ currentStore, config, layers });
+				 resetSelectionStyleChanges();
+				 setMapStatus('Mapa guardado en el servidor.');
+			 } else {
+				 const encoded = result.querySelector('own')?.textContent ?? result.textContent;
+				 const others = Array.from(result.querySelectorAll('others > map'), node => decodeMap(node.textContent));
+				 if (!revision && !others.length && id === serverProject && !serverOwner && !openingProject) throw new Error('Todavía no hay un mapa guardado para esta cuenta.');
+				 if (!revision && id === serverProject && !confirm('Tu cuenta aún no tiene elementos guardados. ¿Abrir el proyecto vacío de elementos propios?')) return false;
+				 if (!await replaceMap(revision ? decodeMap(encoded) : emptyMap(), !revision && id === serverProject)) return false;
+				 activateProject(id, name);
+				 showSharedShapes(others);
+				 sharedMapRevision = null;
+				 setMapStatus('Mapa cargado del servidor.');
+			 }
+			 serverRevision = revision;
+			 serverOwner = owner;
+			 return true;
+		 } finally {
+			 savingMap = false;
+		 }
+	}
+
+	function snapshotForSave() {
+		 const snapshot = captureMapSnapshot();
+		 if (settings.projectMode || serverBase) {
+			 const center = map.getCenter();
+			 snapshot.view = { lat: center.lat(), lng: center.lng(), zoom: map.getZoom() };
+		 }
+		 return snapshot;
+	}
+
+
 	function setMapStatus(message, error = false) {
+		 const notice = document.getElementById('map-notice');
+		 notice.textContent = message;
+		 notice.classList.toggle('error', error);
+		 notice.hidden = false;
+		 clearTimeout(noticeTimer);
+		 noticeTimer = setTimeout(() => { notice.hidden = true; }, error ? 9000 : 3500);
 		 for (const status of document.querySelectorAll('[data-map-save-status]')) {
 				status.textContent = message;
 				status.classList.toggle('text-danger', error);
@@ -466,6 +883,7 @@ function mountLoteador(settings, backend) {
 	}
 
 	function initSharedMap() {
+		 initFileMenu();
 		 document.getElementById('map-access-form').addEventListener('submit', submitSharedMapAccess);
 		 const dialog = document.getElementById('map-access-dialog');
 		 dialog.querySelector('form').insertAdjacentHTML('beforeend', `
@@ -481,8 +899,7 @@ function mountLoteador(settings, backend) {
 				if (await saveStores(true)) dialog.close();
 		 });
 
-		 if (usesSharedMap) {
-				document.getElementById('map-access-open').hidden = false;
+		 if (usesSharedMap || serverBase) {
 				for (const button of document.querySelectorAll('[data-save-map]')) {
 					 button.insertAdjacentHTML('afterend',
 							'<button type="button" class="btn btn-outline-secondary btn-sm" data-save-local>Guardar en este navegador</button>');
@@ -505,14 +922,26 @@ function mountLoteador(settings, backend) {
 	}
 
 	function hasUnsavedChanges() {
-		 if (!settings.projectMode || !storesRepoLoaded) return false;
-		 if (drawingOrigin || savingMap) return true;
+		 return savingMap || hasUnsavedChangesForLoad();
+	}
+
+	function hasUnsavedChangesForLoad() {
+		 if (!storesRepoLoaded) return false;
+		 if (drawingOrigin || networkLinkDraft) return true;
 		 if (last_selection) applyPolygonLabel();
 		 return JSON.stringify(captureMapSnapshot()) !== savedGeometry;
 	}
 
 	async function saveStores(localOnly = false) {
 		 if (drawingOrigin || savingMap || !storesRepoLoaded) return false;
+		 if (serverBase && !localOnly) {
+			 try {
+				 return await exchangeMap('save');
+			 } catch (error) {
+				 setMapStatus(error.message, true);
+				 return false;
+			 }
+		 }
 		 const publish = usesSharedMap && !localOnly;
 		 if (publish && (!sharedMapKey || sharedMapRevision === null)) {
 				showSharedMapAccess('save');
@@ -522,21 +951,23 @@ function mountLoteador(settings, backend) {
 		 savingMap = true;
 		 setMapStatus('Guardando…');
 		 try {
-				const snapshot = captureMapSnapshot();
-				if (settings.projectMode) {
-					 const center = map.getCenter();
-					 snapshot.view = { lat: center.lat(), lng: center.lng(), zoom: map.getZoom() };
-				}
+				const snapshot = snapshotForSave();
 				if (publish) {
 					 await writeSharedMap(snapshot);
 					 try {
-							const saved = await browserMapSnapshot(snapshot);
+							const saved = await browserMapSnapshot({ ...snapshot, baseSharedRevision: sharedMapRevision });
 							savedMapRevision = saved.revision;
 					 } catch (backupError) {
 							console.warn('No se pudo actualizar la copia local.', backupError);
 					 }
 					 setMapStatus('Mapa guardado en el servidor.');
 				} else {
+					 if (serverBase) {
+						 snapshot.serverUrl = serverBase.href;
+						 snapshot.serverRevision = serverRevision;
+						 snapshot.serverProject = serverProject;
+						 snapshot.serverOwner = serverOwner;
+					 }
 					 const draft = usesSharedMap
 							? { ...snapshot, pendingPublish: true, baseSharedRevision: sharedMapRevision }
 							: snapshot;
@@ -545,10 +976,8 @@ function mountLoteador(settings, backend) {
 					 if (usesSharedMap) sessionStorage.removeItem(openServerCopyFlag);
 					 setMapStatus('Mapa guardado en este navegador.');
 				}
-				if (settings.projectMode) {
-					 const { currentStore, config, layers } = snapshot;
-					 savedGeometry = JSON.stringify({ currentStore, config, layers });
-				}
+				const { currentStore, config, layers } = snapshot;
+				savedGeometry = JSON.stringify({ currentStore, config, layers });
 				resetSelectionStyleChanges();
 				updateSelectionPanelListing();
 				return true;
@@ -606,15 +1035,18 @@ function mountLoteador(settings, backend) {
 				if (missing) throw new Error('Falta el archivo de la capa ' + missing + '.json.');
 				if (!confirm('\u00bfRecuperar este mapa? Se reemplazar\u00e1 la copia guardada en este navegador.')) return;
 
-				await browserMapSnapshot({
+				const restored = await browserMapSnapshot({
 					 currentStore: names.includes(backup?.currentStore) ? backup.currentStore : (names.includes(currentStore) ? currentStore : names[0]),
 					 config,
 					 layers: Object.fromEntries(names.map(name => [name, layers[name]])),
 					 pendingPublish: usesSharedMap,
-					 baseSharedRevision: sharedMapRevision
+					 baseSharedRevision: sharedMapRevision,
+					 ...(serverBase ? { serverUrl: serverBase.href, serverProject, serverOwner, serverRevision } : {})
 				});
 				if (usesSharedMap) sessionStorage.removeItem(openServerCopyFlag);
-				window.location.reload();
+				savedMapRevision = restored.revision;
+				await replaceMap(restored, true);
+				setMapStatus('Copia JSON recuperada en este navegador.');
 		 } catch (error) {
 				setMapStatus(error?.message || 'No se pudieron recuperar los archivos JSON.', true);
 		 } finally {
@@ -687,6 +1119,7 @@ function mountLoteador(settings, backend) {
 		 }
 		 map.addListener('idle', updateMapViewUrl);
 		 bindDrawingHistory(map.getDiv());
+		 bindSelection(map.getDiv());
 		 geocoder = maps.Geocoder ? new maps.Geocoder() : null;
 		 if (settings.projectMode) bindMapSearch();
 
@@ -712,8 +1145,8 @@ function mountLoteador(settings, backend) {
 
 		 // Mostrar capas según su bandera visible
 		 refreshStoreVisibility();
+		 savedGeometry = JSON.stringify(captureMapSnapshot());
 		 if (settings.projectMode) {
-			 savedGeometry = JSON.stringify(captureMapSnapshot());
 			 if (settings.parcelExtension) {
 				 import(sameOriginUrl(settings.parcelExtension).href)
 					 .then(() => {
@@ -840,11 +1273,150 @@ function mountLoteador(settings, backend) {
 		 return true;
 	}
 
+	let selectionDrag = null;
+	let ignoreContextUntil = 0;
+
+	function selectGroup(items) {
+		 clearSelection();
+		 if (!items.length) {
+			 setMapStatus('No hay elementos en esta selección.');
+			 return;
+		 }
+		 if (items.length === 1) {
+			 selectShape.call(items[0]);
+			 return;
+		 }
+		 selectedItems = items;
+		 last_selection = items.at(-1);
+		 for (const shape of items) {
+			 if (shape instanceof maps.Polygon) shape.setOptions({ strokeWeight: 5 });
+		 }
+		 showPolygonPanel(true);
+		 updateSelectionPanelListing();
+	}
+
+	function selectByFilter(filter, inside) {
+		 if (!storesRepoLoaded || drawingOrigin || networkLinkDraft) return;
+		 if (drawingWithButton) setProjectDrawing(false);
+		 if (filter === 'none') return clearSelection();
+		 if (filter === 'delete') {
+			 if (selectedItems.length !== 1) return setMapStatus('Selecciona un solo elemento para eliminarlo.');
+			 if (confirm('¿Deseas borrar el elemento seleccionado?')) {
+				 removeShape(last_selection);
+				 renderLayersList();
+			 }
+			 return;
+		 }
+		 const items = [];
+		 for (const [name, store] of Object.entries(stores)) {
+			 if (filter === 'active' && currentStore !== name) continue;
+			 if (filter !== 'all' && filter !== 'active' && !store.visible) continue;
+			 if ((filter === 'marker' || filter === 'polygon') && filter !== store.type) continue;
+			 for (const shape of store.layer) {
+				 if (!inside || inside(shape)) items.push(shape);
+			 }
+		 }
+		 selectGroup(items);
+	}
+
+	function cancelSelectionDrag() {
+		 selectionDrag = null;
+		 document.getElementById('selection-box').hidden = true;
+		 ignoreContextUntil = performance.now() + 500;
+	}
+
+	function bindSelection(element) {
+		 const box = document.getElementById('selection-box');
+		 document.getElementById('selection-menu').addEventListener('click', event => {
+			 const choice = event.target.closest('[data-select]');
+			 if (!choice) return;
+			 if (drawingOrigin || networkLinkDraft) return setMapStatus('Termina o cancela el trazado o la conexión primero.');
+			 selectByFilter(choice.dataset.select);
+		 });
+		 // Impide que Maps desplace el mapa durante la selección con botón derecho.
+		 element.addEventListener('mousedown', event => {
+			 if (selectionDrag && event.button === 2) event.stopPropagation();
+		 }, true);
+		 element.addEventListener('pointerdown', event => {
+			 if (event.button !== 2 || drawingOrigin || networkLinkDraft) return;
+			 event.stopPropagation();
+			 ignoreContextUntil = 0;
+			 selectionDrag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+		 }, true);
+		 document.addEventListener('pointermove', event => {
+			 if (event.pointerId !== selectionDrag?.id) return;
+			 const { x, y } = selectionDrag;
+			 const width = Math.abs(event.clientX - x);
+			 const height = Math.abs(event.clientY - y);
+			 if (box.hidden && Math.max(width, height) < 6) return;
+			 box.hidden = false;
+			 Object.assign(box.style, {
+				 left: Math.min(x, event.clientX) + 'px', top: Math.min(y, event.clientY) + 'px',
+				 width: width + 'px', height: height + 'px'
+			 });
+		 }, true);
+		 document.addEventListener('pointerup', event => {
+			 if (event.pointerId !== selectionDrag?.id) return;
+			 const click = selectionDrag.click;
+			 selectionDrag = null;
+			 if (box.hidden) {
+				 click?.();
+				 return;
+			 }
+			 const rect = box.getBoundingClientRect();
+			 cancelSelectionDrag();
+			 const viewport = element.getBoundingClientRect();
+			 const center = map.getCenter();
+			 const scale = 256 * 2 ** map.getZoom();
+			 const mercator = lat => Math.asinh(Math.tan(lat * Math.PI / 180)) / (2 * Math.PI);
+			 const inBox = point => {
+				 const longitude = (point.lng() - center.lng() + 540) % 360 - 180;
+				 const x = viewport.left + viewport.width / 2 + scale * longitude / 360;
+				 const y = viewport.top + viewport.height / 2 + scale * (mercator(center.lat()) - mercator(point.lat()));
+				 return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+			 };
+			 selectByFilter('visible', shape => shape instanceof maps.Marker
+				 ? inBox(shape.getPosition())
+				 : shape.getPath().getArray().every(inBox));
+		 }, true);
+		 document.addEventListener('pointercancel', event => {
+			 if (event.pointerId === selectionDrag?.id) cancelSelectionDrag();
+		 }, true);
+		 window.addEventListener('blur', () => { if (selectionDrag) cancelSelectionDrag(); });
+	}
+
+	function shapeContextMenu(shape, event) {
+		 if (drawingOrigin) return toggleDrawing(event);
+		 if (!claimMapContextMenu(event) || networkLinkDraft || performance.now() < ignoreContextUntil) return;
+		 if (selectionDrag) {
+			 selectionDrag.click = () => toggleShapeSelection(shape, event);
+			 return;
+		 }
+		 toggleShapeSelection(shape, event);
+	}
+
+	function toggleShapeSelection(shape, event) {
+		 if (shape instanceof maps.Polygon && shape === last_selection && event.vertex != null) {
+			 const path = shape.getPath();
+			 if (path.getLength() > 2) path.removeAt(event.vertex);
+			 return;
+		 }
+		 if (drawingWithButton) setProjectDrawing(false);
+		 if (selectedItems.includes(shape)) removeFromSelection(shape);
+		 else if (!selectedItems.length) selectShape.call(shape);
+		 else addToSelection(shape);
+	}
+
 	function toggleDrawing(event) {
-		 if (!event.latLng || !claimMapContextMenu(event) || networkLinkDraft) return;
+		 if (!event.latLng || !claimMapContextMenu(event) || networkLinkDraft || performance.now() < ignoreContextUntil) return;
+		 if (selectionDrag) {
+			 selectionDrag.click = () => beginDrawing(event.latLng);
+			 return;
+		 }
 		 if (drawingOrigin) finishDrawingDraft();
 		 else beginDrawing(event.latLng);
 	}
+
 
 	function beginDrawing(point, record = true) {
 				clearSelection();
@@ -864,19 +1436,18 @@ function mountLoteador(settings, backend) {
 	function setProjectDrawing(enabled) {
 		 drawingWithButton = enabled;
 		 const button = document.getElementById('project-draw');
-		 button.textContent = enabled ? 'Finalizar trazado' : 'Trazar polígono';
+		 button.textContent = enabled ? 'Finalizar' : 'Trazar';
 		 button.setAttribute('aria-pressed', String(enabled));
 		 map.setOptions({ draggableCursor: enabled ? 'crosshair' : null });
 	}
 
 	function toggleProjectDrawing() {
-		 if (!storesRepoLoaded) return;
+		 if (!storesRepoLoaded || networkLinkDraft) return;
 		 if (!drawingOrigin) {
+			 if (!drawingWithButton) clearSelection();
 			 setProjectDrawing(!drawingWithButton);
-		 } else if (polygonDraft?.getPath().getLength() >= 3) {
-			 finishDrawingDraft();
 		 } else {
-			 setMapStatus('Marca al menos tres vértices antes de finalizar el polígono.', true);
+			 finishDrawingDraft({ allowPartial: true });
 		 }
 	}
 
@@ -1125,13 +1696,19 @@ function mountLoteador(settings, backend) {
 					 return;
 				}
 		 }
-		 if (event.key !== 'Escape') return;
+		 if (event.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+		 if (selectionDrag) {
+			 cancelSelectionDrag();
+			 return;
+		 }
 		 if (drawingOrigin || drawingWithButton || drawingRedo.length) {
 				event.preventDefault();
 				clearDrawingDraft();
 		 } else if (networkLinkDraft) {
 				event.preventDefault();
 				cancelNetworkLink();
+		 } else {
+			 clearSelection();
 		 }
 	}, true);
 
@@ -1197,20 +1774,7 @@ function mountLoteador(settings, backend) {
 
 		 region.addListener('click', selectShape);
 
-		 maps.event.addListener(region, "contextmenu", function (event) {
-				if (drawingOrigin || last_selection !== this) {
-					 toggleDrawing(event);
-					 return;
-				}
-				if (!claimMapContextMenu(event) || networkLinkDraft) return;
-				if (event.vertex != null) {
-					 const path = this.getPath();
-					 if (path.getLength() > 2) path.removeAt(event.vertex);
-					 return;
-				}
-				if (event.edge != null || !confirm('¿Deseas borrar este elemento?')) return;
-				removeShape(this);
-		 });
+		 region.addListener('contextmenu', event => shapeContextMenu(region, event));
 
 		 maps.event.addListener(region, "dblclick", function () {
 				if (drawingOrigin) return;
@@ -1331,15 +1895,7 @@ function mountLoteador(settings, backend) {
 		 }
 
 		 marker.addListener('click', selectShape);
-		 marker.addListener('contextmenu', function (event) {
-				if (drawingOrigin) {
-					 toggleDrawing(event);
-					 return;
-				}
-				if (!claimMapContextMenu(event) || networkLinkDraft) return;
-				if (!confirm('¿Deseas borrar este elemento?')) return;
-				removeShape(this);
-		 });
+		 marker.addListener('contextmenu', event => shapeContextMenu(marker, event));
 		 marker.addListener('dragend', function () {
 				coordinatesChanged(this);
 				reverseGeocodeMarker(this);
@@ -1406,12 +1962,24 @@ function mountLoteador(settings, backend) {
 				label.setAttribute('aria-label', label.title);
 				label.addEventListener('click', () => {
 					 if (networkLinkDraft) return;
+					 if (drawingWithButton && !drawingOrigin) {
+						 beginDrawing(getCenter(poly));
+						 return;
+					 }
 					 if (drawingOrigin) {
 							addPolygonVertex(getCenter(poly));
 							return;
 					 }
 					 selectShape.call(poly, undefined, true);
 					 zoomToPolygon(poly);
+				});
+				label.addEventListener('contextmenu', event => {
+					 event.preventDefault();
+					 event.stopPropagation();
+					 if (performance.now() < ignoreContextUntil || networkLinkDraft) return;
+					 if (drawingOrigin) finishDrawingDraft();
+					 else if (selectionDrag) selectionDrag.click = () => toggleShapeSelection(poly, event);
+					 else toggleShapeSelection(poly, event);
 				});
 				maps.OverlayView.preventMapHitsFrom(label);
 		 }
@@ -1799,7 +2367,10 @@ function mountLoteador(settings, backend) {
 		 if (vertices.length > 1 && vertices[0].equals(vertices.at(-1))) vertices.pop();
 		 const hasPolygon = vertices.length >= 3;
 		 const canActOnPolygon = hasPolygon && !drawingOrigin;
-		 document.getElementById('center-selection').hidden = !canActOnPolygon || !featureEnabled('center-polygon');
+		 const centerButton = document.getElementById('center-selection');
+		 const canCenterMarker = last_selection instanceof maps.Marker && !drawingOrigin;
+		 centerButton.hidden = !(canActOnPolygon || canCenterMarker) || !featureEnabled('center-polygon');
+		 centerButton.textContent = canCenterMarker ? 'Centrar marcador' : 'Centrar polígono';
 		 document.getElementById('duplicate-selection').hidden = !canActOnPolygon || selectedItems.length !== 1 || !featureEnabled('duplicate-polygon');
 		 panel.hidden = !hasPolygon || !featureEnabled('lot-dimensions');
 		 if (lotDiagram.shape !== last_selection) {
@@ -2433,6 +3004,10 @@ function mountLoteador(settings, backend) {
 				chooseNetworkLinkTarget(this);
 				return;
 		 }
+		 if (event && drawingWithButton && !drawingOrigin) {
+			 beginDrawing(event.latLng);
+			 return;
+		 }
 		 if (drawingOrigin && event) {
 				addPolygonVertex(event.latLng);
 				return;
@@ -2442,7 +3017,10 @@ function mountLoteador(settings, backend) {
 		 const multi = event && event.domEvent && (event.domEvent.ctrlKey || event.domEvent.metaKey || event.domEvent.shiftKey);
 
 		 if (!multi) {
-				if (selectedItems.length === 1 && last_selection === this) return;
+				if (selectedItems.length === 1 && last_selection === this) {
+					 if (this instanceof maps.Polygon) this.setOptions({ editable: true, draggable: true });
+					 return;
+				}
 				clearSelection(keepPanel);
 				addToSelection(this, keepPanel);
 				if (this instanceof maps.Polygon) {
@@ -2519,6 +3097,18 @@ function mountLoteador(settings, backend) {
 		 </section>`);
 	 document.getElementById('center-selection').addEventListener('click', () => {
 		 if (last_selection instanceof maps.Polygon) zoomToPolygon(last_selection);
+		 else if (last_selection instanceof maps.Marker) {
+			 const point = last_selection.getPosition();
+			 if (!point) return;
+			 if (map.getZoom() < 19) map.setZoom(19);
+			 map.setCenter(point);
+			 // En pantallas estrechas deja el marcador en la franja libre de la tarjeta.
+			 const panel = document.getElementById('polygon-panel');
+			 const freeWidth = panel.getBoundingClientRect().left - map.getDiv().getBoundingClientRect().left;
+			 if (freeWidth < map.getDiv().clientWidth / 2 + 20 && freeWidth >= 40) {
+				 map.panBy?.(Math.round((map.getDiv().clientWidth - freeWidth) / 2), 0);
+			 }
+		 }
 	 });
 	 document.getElementById('duplicate-selection').addEventListener('click', duplicateSelectedPolygon);
 	 document.title = settings.label || 'Loteador';
@@ -2534,11 +3124,9 @@ function mountLoteador(settings, backend) {
 	 document.getElementById('polygon-label-input').addEventListener('input', applyPolygonLabel);
 	 initLotDiagramZoom();
 	 initSharedMap();
+	 document.getElementById('project-draw').addEventListener('click', toggleProjectDrawing);
 	 if (settings.projectMode) {
 		 document.querySelectorAll('[data-community-nav]').forEach(element => { element.hidden = true; });
-		 const button = document.getElementById('project-draw');
-		 button.hidden = false;
-		 button.addEventListener('click', toggleProjectDrawing);
 		 window.gm_authFailure = () => showEditorError(new Error('Google Maps rechazó la clave. Verifica que esté autorizada para este dominio.'));
 	 }
 	 loadMarkerPreference();

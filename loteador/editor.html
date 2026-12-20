@@ -11,8 +11,8 @@
    <meta name="viewport" content="width=device-width, initial-scale=1">
    <title>Loteador</title>
    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.2.0-beta1/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-0evHe/X+R7YkIZDRvuzKMRqM+OrBnVFBL6DOitfPri4tjfHxaWutUpFmBp4vmVor" crossorigin="anonymous">
-   <script src="editor.js?v=7" defer></script>
-   <link rel="stylesheet" href="editor.css?v=5">
+   <script src="editor.js?v=10" defer></script>
+   <link rel="stylesheet" href="editor.css?v=6">
 </head>
 
 <body>
@@ -20,17 +20,45 @@
    <nav class="navbar navbar-expand-lg bg-light">
       <div class="container-fluid">
          <a class="navbar-brand" id="loteador-title" href="#">Loteador</a>
-         <button id="project-draw" type="button" class="btn btn-outline-primary btn-sm me-2" aria-pressed="false" hidden>Trazar polígono</button>
-         <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarSupportedContent" aria-controls="navbarSupportedContent" aria-expanded="false" aria-label="Toggle navigation">
+         <button id="project-draw" type="button" class="btn btn-outline-primary btn-sm me-2" aria-pressed="false" title="Clic para iniciar, añadir vértices y confirmar con ✓">Trazar</button>
+         <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarSupportedContent" aria-controls="navbarSupportedContent" aria-expanded="false" aria-label="Menú">
             <span class="navbar-toggler-icon"></span>
          </button>
          <div class="collapse navbar-collapse" id="navbarSupportedContent">
             <ul class="navbar-nav me-auto mb-2 mb-lg-0">
+               <li class="nav-item dropdown">
+                  <button class="nav-link btn dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false">Archivo</button>
+                  <ul class="dropdown-menu" id="file-menu">
+                     <li data-project-action hidden><button class="dropdown-item" id="project-new">Nuevo proyecto…</button></li>
+                     <li data-project-action hidden><button class="dropdown-item" id="project-open">Abrir proyecto…</button></li>
+                     <li data-project-action hidden><button class="dropdown-item" id="project-share">Compartir…</button></li>
+                     <li data-project-action hidden><hr class="dropdown-divider"></li>
+                     <li><button class="dropdown-item" id="save-local">Guardar en local</button></li>
+                     <li><button class="dropdown-item" id="load-local">Cargar de local</button></li>
+                     <li><hr class="dropdown-divider"></li>
+                     <li><button class="dropdown-item" id="save-server">Guardar en el servidor</button></li>
+                     <li><button class="dropdown-item" id="load-server">Cargar del servidor</button></li>
+                     <li><hr class="dropdown-divider"></li>
+                     <li><button class="dropdown-item" onclick="loteadorUI.downloadMapBackup()">Descargar JSON</button></li>
+                     <li><button class="dropdown-item" onclick="document.getElementById('map-restore-files').click()">Abrir JSON…</button></li>
+                  </ul>
+               </li>
+               <li class="nav-item dropdown">
+                  <button class="nav-link btn dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false">Selección</button>
+                  <ul class="dropdown-menu" id="selection-menu">
+                     <li><button class="dropdown-item" data-select="all">Seleccionar todo</button></li>
+                     <li><button class="dropdown-item" data-select="visible">Todos los visibles</button></li>
+                     <li><button class="dropdown-item" data-select="active">Capa activa</button></li>
+                     <li><button class="dropdown-item" data-select="polygon">Polígonos visibles</button></li>
+                     <li><button class="dropdown-item" data-select="marker">Marcadores visibles</button></li>
+                     <li><button class="dropdown-item" data-select="none">Quitar selección</button></li>
+                     <li><hr class="dropdown-divider"></li>
+                     <li><button class="dropdown-item text-danger" data-select="delete">Eliminar elemento…</button></li>
+                     <li class="px-3 small text-muted">Arrastra con el botón derecho para seleccionar por área. Clic derecho sobre un elemento para añadirlo o quitarlo.</li>
+                  </ul>
+               </li>
                <li class="nav-item">
                   <a class="nav-link" href="#" onclick="loteadorUI.openLayersPanel(); return false;">Administrar capas</a>
-               </li>
-               <li class="nav-item" id="map-access-open" hidden>
-                  <button type="button" class="nav-link btn btn-link text-start" onclick="loteadorUI.showSharedMapAccess('open')">Mapa compartido</button>
                </li>
                <li class="nav-item dropdown">
                   <a class="nav-link dropdown-toggle" href="#" id="navbarDropdown" role="button" data-bs-toggle="dropdown" aria-expanded="false">
@@ -275,12 +303,30 @@
       </div>
    </div>
    <div id="map"></div>
+   <div id="selection-box" hidden></div>
+   <div id="map-notice" role="status" hidden></div>
    <div id="drawing-controls" role="group" aria-label="Controles de trazado" hidden>
       <button type="button" class="drawing-confirm" title="Confirmar trazado" aria-label="Confirmar trazado" onclick="loteadorUI.finishDrawingDraft({ allowPartial: true })">✓</button>
       <button type="button" class="drawing-cancel" title="Cancelar trazado" aria-label="Cancelar trazado" onclick="loteadorUI.clearDrawingDraft()">×</button>
    </div>
    </main>
 
+   <dialog id="project-dialog" class="rounded border shadow p-3" aria-labelledby="project-title">
+      <div class="d-flex align-items-center justify-content-between gap-3 mb-3">
+         <h5 class="mb-0 text-break" id="project-title"></h5>
+         <button type="button" class="btn-close" aria-label="Cerrar" onclick="this.closest('dialog').close()"></button>
+      </div>
+      <form id="project-form">
+         <label class="form-label" id="project-label" for="project-value"></label>
+         <p class="small text-muted" id="sharing-help">Los invitados podrán ver los elementos del proyecto y editar los suyos. Entrarán con Google desde Archivo → Abrir proyecto.</p>
+         <div class="input-group">
+            <input id="project-value" class="form-control" required>
+            <button class="btn btn-primary"></button>
+         </div>
+      </form>
+      <p id="project-error" class="text-danger small mt-2" role="alert"></p>
+      <ul class="list-group list-group-flush" id="project-list"></ul>
+   </dialog>
    <dialog id="map-access-dialog" class="rounded shadow border p-3" aria-labelledby="map-access-title">
       <form id="map-access-form">
          <h5 id="map-access-title">Abrir mapa compartido</h5>

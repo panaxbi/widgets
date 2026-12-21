@@ -790,6 +790,126 @@ function mountLoteador(settings, backend) {
                 ' · Marcadores: ' + markers.length + ' · Conexiones: ' + links.length, 'small mt-2'));
             return box;
         }
+        const driveIcons = {
+            'Vista previa': 'M2 12Q12 -3 22 12Q12 27 2 12Z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+            Abrir: 'M3 18V5h7l2 3h8v3 M3 19l3-8h16l-3 8Z',
+            Renombrar: 'M4 16 16 4l4 4L8 20l-5 1Z M13 7l4 4 M13 20h8',
+            Duplicar: 'M9 9h12v12H9Z M5 15H3V3h12v2',
+            Borrar: 'M3 6h18 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7',
+            Volver: 'M20 12H4 M11 5l-7 7 7 7'
+        };
+        function iconButton(label, action, blocked = '') {
+            const b = button('', action, 'drive-icon');
+            b.title = blocked || label;
+            b.setAttribute('aria-label', label);
+            b.disabled = !!blocked;
+            const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            svg.setAttribute('viewBox', '0 0 24 24');
+            svg.setAttribute('aria-hidden', 'true');
+            const path = document.createElementNS(svg.namespaceURI, 'path');
+            path.setAttribute('d', driveIcons[label]);
+            svg.append(path);
+            b.append(svg);
+            return b;
+        }
+        function projectActions(f, recent, previewing = false) {
+            const controls = element('div', '', 'drive-actions drive-tools');
+            const active = driveProject?.main.id === f.id;
+            const name = projectNameOf(f);
+            const back = () => browse(recent);
+            const preview = async () => {
+                const project = await api.open(f.id);
+                const box = drawPreview(project);
+                if (!dialog.open) return;
+                show('Vista previa');
+                dialog.classList.add('drive-wide');
+                content.append(element('h6', projectNameOf(project.main), 'text-break'), box,
+                    projectActions(project.main, recent, true));
+            };
+            const cancel = () => button('Cancelar', previewing ? preview : back, 'btn-outline-secondary');
+            function manage(copy) {
+                show(copy ? 'Duplicar proyecto' : 'Renombrar proyecto');
+                const form = element('form');
+                const input = element('input', '', 'form-control my-3');
+                input.required = true;
+                input.maxLength = 100;
+                input.placeholder = 'Nombre del proyecto';
+                input.setAttribute('aria-label', input.placeholder);
+                input.value = copy ? ('Copia de ' + name).slice(0, 100) : name;
+                if (copy) form.append(element('p', 'Se copiará la versión guardada en Drive con todas sus capas y aportaciones. La copia será privada.', 'small'));
+                const footer = element('div', '', 'drive-actions');
+                const submit = element('button', copy ? 'Crear copia' : 'Guardar nombre', 'btn btn-primary btn-sm');
+                footer.append(cancel(), submit);
+                form.append(input, footer);
+                content.append(form);
+                requestAnimationFrame(() => { if (input.isConnected && dialog.open) input.select(); });
+                form.onsubmit = event => {
+                    event.preventDefault();
+                    run(async () => {
+                        const next = input.value.trim();
+                        if (!next || next === name) throw new Error('Escribe un nombre diferente.');
+                        if (copy) {
+                            const project = await api.open(f.id);
+                            if (!project.canCopy) throw new Error('Drive no permite copiar todos los archivos del proyecto.');
+                            if (project.main.version !== f.version) throw new Error('El proyecto cambió. Vuelve a consultar la lista.');
+                            await api.create(next, duplicateSnapshot(project));
+                        } else {
+                            if (active && driveProject.own?.version !== f.version)
+                                throw new Error('El proyecto abierto cambió en Drive. Vuelve a abrirlo antes de renombrarlo.');
+                            const renamed = await api.rename(f, next);
+                            if (active) {
+                                driveProject.main = driveProject.own = renamed;
+                                update();
+                            }
+                        }
+                        submit.disabled = true;
+                        await browse(recent);
+                        setMapStatus(copy ? 'Copia privada creada en Drive.' : 'Proyecto renombrado.');
+                    });
+                };
+            }
+            function removeProject() {
+                show('¿Mover a la papelera?');
+                const confirmTrash = button('Mover a la papelera', async () => {
+                    await api.trash(f);
+                    await browse(recent);
+                    setMapStatus('Proyecto enviado a la papelera de Drive.');
+                }, 'btn-danger');
+                const footer = element('div', '', 'drive-actions');
+                footer.append(cancel(), confirmTrash);
+                content.append(element('p', 'Se moverá la carpeta de «' + name +
+                    '» y sus aportaciones a la papelera de Google Drive. Puedes restaurarla desde Drive.', 'text-break'), footer);
+            }
+            controls.append(previewing ? iconButton('Volver', back) : iconButton('Vista previa', preview),
+                iconButton('Abrir', () => open(f.id)),
+                iconButton('Renombrar', () => manage(false), !f.ownedByMe ? 'Solo el propietario puede renombrar' : ''),
+                iconButton('Duplicar', () => manage(true), !f.capabilities?.canCopy ? 'Drive no permite duplicar este proyecto' : ''),
+                iconButton('Borrar', removeProject, active ? 'Cierra el proyecto antes de borrarlo' : !f.ownedByMe ? 'Solo el propietario puede borrar' : ''));
+            return controls;
+        }
+        function duplicateSnapshot(project) {
+            const { currentStore, config, layers, view } = project.base;
+            validateSnapshot(project.base);
+            const copy = { currentStore, config: { ...config }, layers: { ...layers }, view };
+            // Keep each contribution editable without inheriting its Drive permissions.
+            for (const [index, part] of project.contributions.entries()) {
+                validateSnapshot(part);
+                for (const [key, items] of Object.entries(part.layers)) {
+                    if (!items.length) continue;
+                    let label = key, suffix = 2;
+                    while (Object.hasOwn(copy.config, label)) label = key + '_' + suffix++;
+                    copy.config[label] = part.config[key];
+                    copy.layers[label] = items.map(item => {
+                        if (!item.networkId) return item;
+                        const prefix = 'copy_' + index + '_';
+                        return { ...item, networkId: prefix + item.networkId,
+                            networkLinks: item.networkLinks?.map(link => ({ ...link, to: prefix + link.to })) };
+                    });
+                }
+            }
+            validateSnapshot(copy);
+            return copy;
+        }
         async function browse(recent = false) {
             const files = await api.projects();
             show(recent ? 'Proyectos recientes' : 'Abrir desde Google Drive');
@@ -811,36 +931,7 @@ function mountLoteador(settings, backend) {
                 entry.append(title);
                 const date = entry.insertCell();
                 date.textContent = new Date(f.modifiedTime).toLocaleDateString('es-MX');
-                const controls = element('div', '', 'drive-actions');
-                entry.insertCell().append(controls);
-                const back = label => button(label, () => browse(recent), 'btn-outline-secondary');
-                const openButton = () => button('Abrir', () => open(f.id), 'btn-primary');
-                const preview = button('Vista previa', async () => {
-                    const box = drawPreview(await api.open(f.id));
-                    if (!dialog.open) return;
-                    show('Vista previa');
-                    dialog.classList.add('drive-wide');
-                    content.append(element('h6', name, 'text-break'), box);
-                    const footer = element('div', '', 'drive-actions');
-                    footer.append(back('Volver'), openButton());
-                    content.append(footer);
-                });
-                const trash = button('Borrar', () => {
-                    show('¿Mover a la papelera?');
-                    const cancel = back('Cancelar');
-                    const confirmTrash = button('Mover a la papelera', async () => {
-                        await api.trash(f);
-                        await browse(recent);
-                        setMapStatus('Proyecto enviado a la papelera de Drive.');
-                    }, 'btn-danger');
-                    const footer = element('div', '', 'drive-actions');
-                    footer.append(cancel, confirmTrash);
-                    content.append(element('p', 'Se moverá la carpeta de «' + name +
-                        '» y sus aportaciones a la papelera de Google Drive. Puedes restaurarla desde Drive.', 'text-break'), footer);
-                }, 'btn-outline-danger');
-                trash.disabled = active || !f.ownedByMe;
-                trash.title = active ? 'Cierra el proyecto antes de borrarlo' : !f.ownedByMe ? 'Solo el propietario puede borrar' : 'Mover a la papelera';
-                controls.append(preview, openButton(), trash);
+                entry.insertCell().append(projectActions(f, recent));
             }
             if (!recent) {
                 content.append(button('Buscar compartidos en Drive…', async () => {
@@ -3581,7 +3672,7 @@ function showEditorError(error) {
 function loteadorDrive(clientId, folderName, pickerKey) {
     const scope = 'https://www.googleapis.com/auth/drive.file';
     const folderType = 'application/vnd.google-apps.folder';
-    const fields = 'id,name,version,modifiedTime,appProperties,parents,ownedByMe,capabilities(canEdit),trashed,shared,mimeType,size';
+    const fields = 'id,name,version,modifiedTime,appProperties,parents,ownedByMe,capabilities(canEdit,canCopy),trashed,shared,mimeType,size';
     const scripts = new Map();
     let session;
 
@@ -3710,6 +3801,8 @@ function loteadorDrive(clientId, folderName, pickerKey) {
             if (row.appProperties?.pxType !== 'contribution') throw new Error('Aportación inválida.');
             files.push({ row, data: await read(row) });
         }
+        result.canCopy = files.every(({ row }) => row.capabilities?.canCopy);
+        result.contributions = files.slice(1).map(({ data }) => data);
         for (const { row, data } of files) {
             if (row.id === ownId && row.capabilities.canEdit && !main.appProperties['inactive_' + user]) {
                 result.own = row;
@@ -3743,6 +3836,20 @@ function loteadorDrive(clientId, folderName, pickerKey) {
         if (entries.some(entry => !ids.has(entry.id)) || entries.length !== ids.size)
             throw new Error('Revisa los archivos de la carpeta antes de ' + operation + '.');
         return { dir, main };
+    }
+    async function rename(fileRow, name) {
+        const { dir, main } = await ownedFolder({ main: fileRow, user: session.user.permissionId }, 'renombrar');
+        if (main.version !== fileRow.version || main.parents[0] !== fileRow.parents?.[0])
+            throw new Error('El proyecto cambió. Vuelve a consultar la lista antes de renombrar.');
+        const change = (id, value) => api(file(id), { fields }, 'PATCH', { name: value });
+        await change(dir.id, name);
+        try {
+            return await change(main.id, name + '.loteador');
+        } catch (error) {
+            try { await change(dir.id, dir.name); }
+            catch { throw new Error('No se pudo restaurar el nombre de la carpeta. Revisa Google Drive.'); }
+            throw error;
+        }
     }
     async function trash(fileRow) {
         const { dir, main } = await ownedFolder({ main: fileRow, user: session.user.permissionId }, 'borrar');
@@ -3810,7 +3917,7 @@ function loteadorDrive(clientId, folderName, pickerKey) {
             builder.build().setVisible(true);
         });
     }
-    return { prepare, connect, projects, open, create, save, trash, share, revoke, members, pick,
+    return { prepare, connect, projects, open, create, save, rename, trash, share, revoke, members, pick,
         disconnect() { session = null; } };
 }
 

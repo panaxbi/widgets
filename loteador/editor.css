@@ -356,3 +356,20 @@
          .drive-files .drive-actions { flex-wrap: wrap; }
          .drive-files button { flex: 1 auto; min-height: 42px; }
       }
+      .drive-tools .drive-icon {
+         display: inline-grid; place-items: center; width: 36px; height: 36px;
+         background: #fff; color: #345473; border: 1px solid #cedbe7;
+      }
+      .drive-tools .drive-icon svg {
+         width: 19px; height: 19px; stroke: currentColor; stroke-width: 1.8;
+         fill: none; stroke-linecap: round; stroke-linejoin: round;
+      }
+      .drive-tools .drive-icon[aria-label="Abrir"] { color: #fff; background: #0967d9; border-color: #0967d9; }
+      .drive-tools .drive-icon[aria-label="Borrar"] { color: #bd2836; }
+      .drive-tools .drive-icon:enabled:hover { background: #eaf3ff; color: #064b9a; border-color: #83b5f6; }
+      .drive-tools .drive-icon[aria-label="Borrar"]:enabled:hover { background: #fff0f1; color: #ad1726; border-color: #efabb1; }
+      .drive-tools .drive-icon:disabled { opacity: .42; pointer-events: auto; cursor: not-allowed; }
+      @media (max-width: 610px) {
+         .drive-tools { gap: 5px; }
+         .drive-tools .drive-icon { flex: 1 1 36px; min-height: 42px; }
+      }

@@ -332,3 +332,27 @@
       #project-dialog[inert] { opacity: .8; }
 
       #file-menu { max-height: 70dvh; overflow-y: auto; }
+
+      #drive-dialog.drive-wide { width: min(760px, calc(100% - 24px)); }
+      .drive-files { width: 100%; font-size: .9rem; }
+      .drive-files :is(td, th) { padding: .7rem .35rem; border-bottom: 1px solid #dee5ec; }
+      .drive-files thead { color: #526479; background: #f3f6fa; font-size: .8rem; }
+      .drive-files tbody th { font-weight: 500; overflow-wrap: anywhere; }
+      .drive-files td { width: 1%; white-space: nowrap; color: #526479; }
+      .drive-files th:last-child { text-align: right; padding-right: .75rem; }
+      .drive-files tbody tr:hover { background: #f7faff; }
+      .drive-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
+      .drive-files .drive-actions { flex-wrap: nowrap; }
+      .drive-preview canvas { display: block; width: 100%; border-radius: .5rem; background: #eff6fa; }
+      #drive-error:empty { display: none; }
+      @media (max-width: 610px) {
+         .drive-files, .drive-files tbody { display: block; }
+         .drive-files tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-bottom: 1px solid #dee5ec; padding: .65rem 0; gap: .6rem; }
+         .drive-files :is(td, th) { width: auto; padding: 0; border: 0; }
+         .drive-files thead { display: block; }
+         .drive-files thead tr { padding: .4rem; }
+         .drive-files thead th:last-child { display: none; }
+         .drive-files td:last-child { grid-column: 1 / -1; }
+         .drive-files .drive-actions { flex-wrap: wrap; }
+         .drive-files button { flex: 1 auto; min-height: 42px; }
+      }

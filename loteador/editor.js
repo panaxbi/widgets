@@ -605,6 +605,7 @@ function mountLoteador(settings, backend) {
             get('drive-title').textContent = title;
             get('drive-account').textContent = account?.emailAddress || '';
             message.textContent = '';
+            dialog.classList.remove('drive-wide');
             content.replaceChildren();
             if (!dialog.open) dialog.showModal();
         }
@@ -710,12 +711,136 @@ function mountLoteador(settings, backend) {
             if (!project.map) own.view = project.base.view;
             if (await activate(project, own, true)) setMapStatus(project.own ? 'Proyecto abierto.' : 'Proyecto de solo lectura.');
         }
+        function element(tag, text, style) {
+            const node = document.createElement(tag);
+            if (text) node.textContent = text;
+            if (style) node.className = style;
+            return node;
+        }
+        function drawPreview(project) {
+            const polygons = [], markers = [], links = [];
+            let west = Infinity, east = -Infinity, north = -Infinity, south = Infinity;
+            function include(point) {
+                west = Math.min(west, point.lng);
+                east = Math.max(east, point.lng);
+                north = Math.max(north, point.lat);
+                south = Math.min(south, point.lat);
+            }
+            for (const snapshot of [project.map, ...project.others].filter(Boolean)) {
+                validateSnapshot(snapshot);
+                const devices = new Map();
+                for (const [name, layer] of Object.entries(snapshot.config)) {
+                    for (const item of snapshot.layers[name]) {
+                        if (layer.type === 'marker') {
+                            const point = item.point || item.position || item.coord || item;
+                            include(point);
+                            markers.push(point);
+                            if (item.networkId) devices.set(item.networkId, point);
+                            for (const link of item.networkLinks || []) links.push([point, devices, link.to]);
+                        } else {
+                            const path = item.coord || item.coordinates || item;
+                            path.forEach(include);
+                            polygons.push(path);
+                        }
+                    }
+                }
+            }
+            const box = element('div', '', 'drive-preview');
+            if (!markers.length && !polygons.length) {
+                box.append(element('p', 'Proyecto vacío'));
+                return box;
+            }
+            const canvas = element('canvas');
+            canvas.width = 1200;
+            canvas.height = 520;
+            canvas.setAttribute('aria-label', 'Vista previa de todas las capas, incluidas las ocultas');
+            const ctx = canvas.getContext('2d');
+            const ratio = Math.cos((north + south) * Math.PI / 360);
+            const scale = Math.min(1140 / Math.max((east - west) * ratio, 1e-9), 460 / Math.max(north - south, 1e-9));
+            const xy = p => [600 + (p.lng - (west + east) / 2) * scale * ratio, 260 - (p.lat - (north + south) / 2) * scale];
+            ctx.strokeStyle = '#326486';
+            ctx.fillStyle = 'rgba(53,128,177,.14)';
+            ctx.lineWidth = 1.5;
+            for (const path of polygons) {
+                ctx.beginPath();
+                for (const point of path) ctx.lineTo(...xy(point));
+                ctx.closePath();
+                ctx.fill();
+                ctx.stroke();
+            }
+            ctx.strokeStyle = '#008477';
+            ctx.lineWidth = 4;
+            for (const [from, devices, to] of links) {
+                if (!devices.has(to)) continue;
+                ctx.beginPath();
+                ctx.moveTo(...xy(from));
+                ctx.lineTo(...xy(devices.get(to)));
+                ctx.stroke();
+            }
+            ctx.fillStyle = '#bf411e';
+            ctx.strokeStyle = '#fff';
+            ctx.lineWidth = 2;
+            for (const p of markers) {
+                ctx.beginPath();
+                ctx.arc(...xy(p), 8, 0, 2 * Math.PI);
+                ctx.fill();
+                ctx.stroke();
+            }
+            box.append(canvas, element('p', 'Todas las capas · Polígonos: ' + polygons.length +
+                ' · Marcadores: ' + markers.length + ' · Conexiones: ' + links.length, 'small mt-2'));
+            return box;
+        }
         async function browse(recent = false) {
             const files = await api.projects();
             show(recent ? 'Proyectos recientes' : 'Abrir desde Google Drive');
+            dialog.classList.add('drive-wide');
             if (!files.length) row('No hay proyectos autorizados todavía.');
+            const table = element('table', '', 'drive-files');
+            table.setAttribute('aria-label', 'Proyectos de Google Drive');
+            const header = table.createTHead().insertRow();
+            for (const name of ['Proyecto', 'Modificado', 'Acciones']) header.append(element('th', name));
+            const body = table.createTBody();
+            if (files.length) content.append(table);
             for (const f of files.slice(0, recent ? 8 : undefined)) {
-                row(projectNameOf(f) + ' · ' + new Date(f.modifiedTime).toLocaleDateString('es-MX'), button('Abrir', () => open(f.id)));
+                const name = projectNameOf(f);
+                const entry = body.insertRow();
+                const active = driveProject?.main.id === f.id;
+                const title = element('th', name);
+                title.scope = 'row';
+                if (active) title.append(element('small', 'Abierto', 'd-block text-primary'));
+                entry.append(title);
+                const date = entry.insertCell();
+                date.textContent = new Date(f.modifiedTime).toLocaleDateString('es-MX');
+                const controls = element('div', '', 'drive-actions');
+                entry.insertCell().append(controls);
+                const back = label => button(label, () => browse(recent), 'btn-outline-secondary');
+                const openButton = () => button('Abrir', () => open(f.id), 'btn-primary');
+                const preview = button('Vista previa', async () => {
+                    const box = drawPreview(await api.open(f.id));
+                    if (!dialog.open) return;
+                    show('Vista previa');
+                    dialog.classList.add('drive-wide');
+                    content.append(element('h6', name, 'text-break'), box);
+                    const footer = element('div', '', 'drive-actions');
+                    footer.append(back('Volver'), openButton());
+                    content.append(footer);
+                });
+                const trash = button('Borrar', () => {
+                    show('¿Mover a la papelera?');
+                    const cancel = back('Cancelar');
+                    const confirmTrash = button('Mover a la papelera', async () => {
+                        await api.trash(f);
+                        await browse(recent);
+                        setMapStatus('Proyecto enviado a la papelera de Drive.');
+                    }, 'btn-danger');
+                    const footer = element('div', '', 'drive-actions');
+                    footer.append(cancel, confirmTrash);
+                    content.append(element('p', 'Se moverá la carpeta de «' + name +
+                        '» y sus aportaciones a la papelera de Google Drive. Puedes restaurarla desde Drive.', 'text-break'), footer);
+                }, 'btn-outline-danger');
+                trash.disabled = active || !f.ownedByMe;
+                trash.title = active ? 'Cierra el proyecto antes de borrarlo' : !f.ownedByMe ? 'Solo el propietario puede borrar' : 'Mover a la papelera';
+                controls.append(preview, openButton(), trash);
             }
             if (!recent) {
                 content.append(button('Buscar compartidos en Drive…', async () => {
@@ -3606,18 +3731,25 @@ function loteadorDrive(clientId, folderName, pickerKey) {
         project.own = updated;
         if (row.id === main.id) project.main = updated;
     }
-    async function ownedFolder(project) {
+    async function ownedFolder(project, operation = 'compartir') {
         const main = await meta(project.main.id);
         if (project.user !== session.user.permissionId || !main.ownedByMe || main.trashed || !main.parents?.length)
-            throw new Error('Solo el propietario puede compartir este proyecto.');
+            throw new Error('Solo el propietario puede ' + operation + ' este proyecto.');
         const dir = await meta(main.parents[0]);
         if (!dir.ownedByMe || dir.appProperties?.pxType !== 'folder' || dir.trashed)
             throw new Error('La carpeta del proyecto cambió.');
         const entries = await list("'" + dir.id + "' in parents");
         const ids = new Set([main.id, ...participants(main).map(p => p.id)]);
         if (entries.some(entry => !ids.has(entry.id)) || entries.length !== ids.size)
-            throw new Error('Revisa los archivos de la carpeta antes de compartir.');
+            throw new Error('Revisa los archivos de la carpeta antes de ' + operation + '.');
         return { dir, main };
+    }
+    async function trash(fileRow) {
+        const { dir, main } = await ownedFolder({ main: fileRow, user: session.user.permissionId }, 'borrar');
+        if (main.version !== fileRow.version || main.parents[0] !== fileRow.parents?.[0])
+            throw new Error('El proyecto cambió. Vuelve a consultar la lista antes de borrar.');
+        const result = await api(file(dir.id), { fields: 'trashed' }, 'PATCH', { trashed: true });
+        if (!result.trashed) throw new Error('Drive no confirmó el envío a la papelera.');
     }
     const grant = (id, emailAddress, role, notify) => api(file(id) + '/permissions',
         { sendNotificationEmail: notify, fields: 'id' }, 'POST', { type: 'user', emailAddress, role });
@@ -3678,7 +3810,7 @@ function loteadorDrive(clientId, folderName, pickerKey) {
             builder.build().setVisible(true);
         });
     }
-    return { prepare, connect, projects, open, create, save, share, revoke, members, pick,
+    return { prepare, connect, projects, open, create, save, trash, share, revoke, members, pick,
         disconnect() { session = null; } };
 }
 

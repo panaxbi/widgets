@@ -1,4 +1,4 @@
-﻿<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns="http://www.w3.org/1999/xhtml"
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns="http://www.w3.org/1999/xhtml"
 xmlns:xo="http://panax.io/xover"
 xmlns:session="http://panax.io/session"
 xmlns:sitemap="http://panax.io/sitemap"
@@ -10,6 +10,7 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 
 	<xsl:template match="/" priority="-1">
 		<script src="shell.js"/>
+		<script src="/widgets/shell/report-scroll.js?v=261223_1" defer="defer"></script>
 		<xsl:apply-templates mode="shell:widget"/>
 	</xsl:template>
 
@@ -63,12 +64,74 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 					
 				}
 				
-				#shell > header h1 {
-					color: var(--color-title-header);
-					margin-bottom: 0;
-					margin-left: 1.5rem;
+				@media screen {
+					#shell > main { min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
+					#shell > main:has(+ input.shell-scroll:not([hidden])) {
+						scrollbar-width: none;
+						box-sizing: border-box;
+						width: calc(100% - 15px);
+					}
+					#shell > input.shell-scroll:not([hidden]) {
+						appearance: none;
+						position: absolute;
+						right: 0;
+						writing-mode: vertical-lr;
+						direction: ltr;
+						width: 15px;
+						margin: 0;
+						padding: 0;
+						background: var(--shell-scroll-track, #f0f2f4);
+						cursor: pointer;
+						touch-action: none;
+					}
+					#shell > input.shell-scroll::-webkit-slider-thumb {
+						appearance: none;
+						width: 10px;
+						height: var(--thumb-size);
+						background: var(--shell-scroll-thumb, #79858b);
+						border-radius: 1rem;
+					}
+					#shell > input.shell-scroll::-moz-range-thumb {
+						width: 10px;
+						height: var(--thumb-size);
+						background: var(--shell-scroll-thumb, #79858b);
+						border: 0;
+						border-radius: 1rem;
+					}
+				}
+				@media print { #shell > input.shell-scroll { display: none; } }
+
+				#shell > nav.navbar .navbar-collapse { min-width: 0; }
+				#shell > nav.navbar .navbar-collapse > header {
+					position: static;
+					flex: 1 1 0;
+					min-width: 0;
+					width: auto;
+					margin: 0 !important;
+					padding: 0 1rem !important;
+					container-type: inline-size;
+				}
+				#shell > nav.navbar .navbar-collapse > header h1 {
+					position: static;
+					margin: 0;
+					color: var(--color-title-header, inherit);
+					font-size: var(--shell-title-size, clamp(1rem, 5.8cqi, 2rem)) !important;
+					line-height: 1.15;
 					text-align: center;
-                    position: fixed;
+					text-wrap: balance;
+					overflow-wrap: anywhere;
+				}
+				#shell > nav.navbar .navbar-collapse > header + .search:empty { display: none; }
+				@media (max-width: 68rem) {
+					#shell > nav.navbar #dropdownMenuLink:has(svg) { font-size: 0; }
+					#shell > nav.navbar #dropdownMenuLink:has(svg)::after { font-size: 1rem; }
+				}
+				@media (max-width: 42rem) {
+					#shell > nav.navbar { padding-inline: .5rem !important; }
+					#shell > nav.navbar .navbar-collapse { flex-wrap: wrap; }
+					#shell > nav.navbar .navbar-collapse > header { order: 1; flex-basis: 100%; padding: .5rem 0 0 !important; }
+					#shell > nav.navbar .navbar-collapse > :first-child img { max-width: 16vw; object-fit: contain; }
+					#shell > nav.navbar .navbar-nav .btn { padding-inline: .4rem; }
 				}
 				
 				#shell > footer {
@@ -128,7 +191,6 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 				nav .logo { max-height: 40px; }
 				]]>
 			</style>
-			<xsl:apply-templates mode="shell:nav-title" select="."/>
 			<nav class="navbar navbar-expand navbar-light" style="padding:.6rem 1.25rem; position: sticky;">
 				<span class="menu_toggle" style="font-size:30px; margin-right: .5rem;" onclick="toggleSidebar()">
 					&#9776;
@@ -140,6 +202,7 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 							<img id="logo" class="logo" src="assets/logo.png" xo:use-attribute-sets="shell:logo"/>
 						</a>
 					</div>
+					<xsl:apply-templates mode="shell:nav-title" select="."/>
 					<div class="anteanter_section search"></div>
 					<span xo-source="#menu">
 					</span>
@@ -148,6 +211,7 @@ xmlns:xlink="http://www.w3.org/1999/xlink"
 			<span class="page-menu" xo-source="active" xo-stylesheet="../page_navbar.xslt"/>
 			<main>
 			</main>
+			<input class="shell-scroll" type="range" min="0" value="0" hidden="hidden" aria-label="Desplazamiento vertical del reporte"/>
 			<footer class="d-flex flex-wrap justify-content-between align-items-center py-2 px-3 trash-zone">
 				<div id="page_controls" xo-source="active" xo-stylesheet="../page_controls.xslt" class="col-md-8 d-flex align-items-center">
 				</div>

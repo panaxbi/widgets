@@ -3,7 +3,7 @@
       return (target.source || target).fetch({ cache: 'reload' })
   })
 </script>
-<template role="button" class="btn" tabindex="0">
+<template shadowrootmode="open" role="button" class="btn" tabindex="0">
   <script>
     xover.listener.on(['urlchange', 'success'], function ({ url }) {
         if (!url?.source?.document || url.source.document !== xover.references.scopeDocument.call(self)) return;
